@@ -30,7 +30,7 @@ Add this to `~/.bashrc` (if it's missing, `submit.sh` falls back to hostname mat
 
 ```bash
 export AG_CLUSTER=helix        # or uc3, horeka, horeka2, sasselab3
-# export AG_SLURM_ACCOUNT=...  # only if the cluster needs --account
+# export AG_SLURM_ACCOUNT=...  # only if the cluster needs --account (Helix defaults to bw26j004)
 ```
 
 The conda env must exist on each machine at `~/miniforge3`. To use a different location or
@@ -138,7 +138,7 @@ slurm/submit.sh --dry-run ...    # print the command without running it
 | `configs/hqm_pilot.yaml` | 40 | 32G | 2 | 06:00:00 |
 | `configs/finetune_full_hmrbo_132kb.yaml` (no longer exists; full finetune) | 80 | 320G | 16 | 48:00:00 |
 | `configs/hqmrboc_132kb_junctions_full.yaml` (HoreKa 2, estimated: ~15-18 h/epoch, chain 48 h jobs) | H200 (`--partition gpu-h200`) | 64G | 8 | 48:00:00 |
-| `configs/khrameeva_hqpb_132kb_junctions.yaml` (untested at full scale) | 80 | 64G | 4 | 48:00:00 |
+| `configs/khrameeva_hqpb_132kb_junctions.yaml`, `configs/brawand_132kb_junctions.yaml` (untested at full scale) | 80 | 64G | 4 | 48:00:00 |
 | `configs/khrameeva_132kb.yaml`, `configs/brawand_132kb.yaml` (untested at full scale; settings of `hqmrboc_132kb.yaml`) | 80 | 32G | 2 | 48:00:00 |
 | `prepare_khrameeva` / `prepare_brawand` (CPU, per species; ~15-30 min on a workstation) | – | 96G | 2 | 08:00:00 |
 | `evaluate_splice` / `evaluate_splice_brawand` | 40 | 40G | 1 | 12:00:00 |

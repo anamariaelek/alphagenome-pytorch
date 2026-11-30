@@ -15,7 +15,8 @@
 #   --time T     walltime, e.g. 36:00:00 (default 24:00:00)
 #   --partition P  override the cluster's default GPU (or, with --cpu, CPU) partition
 #   --name NAME  job name (default: ft-<config stem> for finetune_splice, else JOB-<arg1>)
-#   --account A  Slurm account (default $AG_SLURM_ACCOUNT if set)
+#   --account A  Slurm account (default $AG_SLURM_ACCOUNT, else the cluster profile's
+#                AG_DEFAULT_ACCOUNT: bw26j004 on Helix)
 #   --sbatch-arg X  extra raw sbatch argument, repeatable (e.g. --sbatch-arg --dependency=afterok:123)
 #   --dry-run    print the command instead of running it
 #
@@ -76,12 +77,16 @@ fi
 
 source "${AG_ROOT}/slurm/clusters/detect.sh"
 source "${AG_ROOT}/slurm/clusters/${AG_CLUSTER}.sh"
+ACCOUNT=${ACCOUNT:-${AG_DEFAULT_ACCOUNT:-}}
 
 if [[ -z "${NAME}" ]]; then
     if [[ "${JOB}" == finetune_splice && $# -ge 1 ]]; then
-        NAME="ft-$(basename "${1%.yaml}")"
+        SUFFIX=$(basename -- "${1%.yaml}")
+        NAME="ft-${SUFFIX#"${SUFFIX%%[!-]*}"}"
     else
-        NAME="${JOB}${1:+-$(basename "$1")}"
+        SUFFIX=${1:+$(basename -- "$1")}
+        SUFFIX=${SUFFIX#"${SUFFIX%%[!-]*}"}
+        NAME="${JOB}${SUFFIX:+-${SUFFIX}}"
     fi
 fi
 

@@ -7,6 +7,9 @@
 
 AG_USE_SLURM=1
 
+# Default Slurm account; $AG_SLURM_ACCOUNT or submit.sh --account override it.
+AG_DEFAULT_ACCOUNT=bw26j004
+
 # sbatch args for one GPU with at least $1 GB of memory.
 cluster_gpu_args() {
     local gpu_mem=$1 partition=${2:-gpu-single}
