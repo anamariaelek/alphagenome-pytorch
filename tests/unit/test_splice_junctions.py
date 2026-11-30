@@ -331,7 +331,9 @@ def test_junction_tissue_init_khrameeva_regions(tmp_path):
 
     names = ["cerebellum", "cerebellar hemisphere", "dorsolateral prefrontal cortex",
              "caudate nucleus", "amygdala", "hypothalamus", "occipital lobe",
-             "temporal lobe", "brain", "liver"]
+             "temporal lobe", "brain", "liver", "ammon's horn", "diencephalon",
+             "frontal cortex", "parietal lobe", "anterior cingulate cortex", "putamen",
+             "nucleus accumbens", "substantia nigra"]
     meta = pd.DataFrame({
         "idx": list(range(len(names))),
         "biosample_name": names,
@@ -348,10 +350,37 @@ def test_junction_tissue_init_khrameeva_regions(tmp_path):
         "Amygdala_14": ["amygdala"],
         "Hypothalamus_14": ["hypothalamus"],
         "1aryVisualBA17_14": ["occipital lobe"],
-        "Hippocampus_14": ["temporal lobe"],
-        "Thalamus_14": ["brain"],
+        "Hippocampus_14": ["ammon's horn"],
+        "Thalamus_14": ["diencephalon"],
         "CorpusCallosumAnterior_14": ["brain"],
+        # cortex: nearest lobe or cortex track
+        "1aryAuditoryBA4142_14": ["temporal lobe"],
+        "2aryAuditoryBA22_14": ["temporal lobe"],
+        "InferiorTemporalBA20_14": ["temporal lobe"],
+        "EntorhinalCortex_14": ["temporal lobe"],
+        "1aryMotorBA4_14": ["frontal cortex"],
+        "PremotorBA6_14": ["frontal cortex"],
+        "PrefrontalBA10_14": ["frontal cortex"],
+        "OrbitofrontalBA11_14": ["frontal cortex"],
+        "VentrolateralPrefrontalBA44_14": ["frontal cortex"],
+        "1arySomatosensoryBA312_14": ["parietal lobe"],
+        "PrecuneusBA7_14": ["parietal lobe"],
+        "SupramarginalBA40_14": ["parietal lobe"],
+        "2aryVisualBA1819_14": ["occipital lobe"],
+        "CingulateAnteriorBA24_14": ["anterior cingulate cortex"],
+        "CingulateAnteriorBA32_14": ["anterior cingulate cortex"],
+        # basal ganglia / midbrain regions with their own tracks
+        "Putamen_14": ["putamen"],
+        "NucleusAccumbens_14": ["nucleus accumbens"],
+        "SubstantiaNigra_14": ["substantia nigra"],
+        # no closer track
+        "CingulatePosteriorBA31_14": ["brain"],
+        "InsularPosteriorCortex_14": ["brain"],
+        "GlobusPallidus_14": ["brain"],
+        "InternalCapsule_14": ["brain"],
+        "CorpusCallosumPosterior_14": ["brain"],
     }
+    assert len(expected) == 33  # every Khrameeva region
     labels = {c: i for i, c in enumerate(expected)}
     got = junction_tissue_init(labels, {0: str(csv)})[0]
     for cond, tissues in expected.items():

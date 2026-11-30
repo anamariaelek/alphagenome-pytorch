@@ -183,6 +183,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--min-coverage", type=int, default=10,
                         help="Min (Alpha+Beta) coverage for usage targets (default: 10)")
+    parser.add_argument(
+        "--impute-unobserved-tissues", dest="impute_unobserved_tissues",
+        action=argparse.BooleanOptionalAction, default=None,
+        help="With --observed-conditions-only, score tissues where a site has no "
+             "observation as usage 0. Default: the model config's "
+             "impute_unobserved_tissues (matching training), else True.",
+    )
     parser.add_argument("--output-dir", required=True,
                         help="Directory to save results JSON and plots.")
     parser.add_argument(
@@ -238,6 +245,14 @@ def parse_args() -> argparse.Namespace:
         help="Minimum true one-vs-rest usage contrast for a (site, tissue) to count "
              "as a genuine marker for --tissue-contrast (default: 0.25, matches "
              "training's marker_floor default).",
+    )
+    parser.add_argument(
+        "--tissue-contrast-min-conditions", type=int, default=None,
+        help="Minimum observed conditions required in both the own tissue and the "
+             "pooled rest for a (site, tissue) to be scored by --tissue-contrast. "
+             "Default: the model config's tissue_contrast_min_conditions (matching "
+             "training), else 2. Datasets with one sample per tissue (e.g. Brawand) "
+             "need 1, otherwise no site is eligible.",
     )
     parser.add_argument(
         "--observed-conditions-only", action="store_true",
@@ -409,6 +424,10 @@ def load_data_config(data_cfg_path: Path, eval_species: list[str]) -> list[dict]
 # Used to match data config species (by common name) to model species (by annotation path)
 SPECIES_NAME_MAP = {
     "human": "Homo_sapiens",
+    "chimpanzee": "Pan_troglodytes",
+    "bonobo": "Pan_paniscus",
+    "gorilla": "Gorilla_gorilla",
+    "orangutan": "Pongo_abelii",
     "mouse": "Mus_musculus",
     "rat": "Rattus_norvegicus",
     "rabbit": "Oryctolagus_cuniculus",
@@ -2631,6 +2650,23 @@ def main() -> None:
     model_cfg = load_config(model_cfg_path, logger=logger)
     logger.info(f"Checkpoint   : {pth_path}")
     logger.info(f"Model config : {model_cfg_path}")
+    tc_min_conditions = (
+        args.tissue_contrast_min_conditions
+        if args.tissue_contrast_min_conditions is not None
+        else int(model_cfg.get("tissue_contrast_min_conditions", 2))
+    )
+    if args.tissue_contrast:
+        logger.info(f"Tissue contrast min conditions: {tc_min_conditions}")
+    # Synthetic usage-0 targets for tissues where a site is unobserved: follow
+    # the model's training setting unless overridden (old configs lack the key
+    # and trained with the loader default, True).
+    impute_unobserved = (
+        args.impute_unobserved_tissues
+        if args.impute_unobserved_tissues is not None
+        else bool(model_cfg.get("impute_unobserved_tissues", True))
+    )
+    if args.observed_conditions_only:
+        logger.info(f"Impute unobserved tissues as usage 0: {impute_unobserved}")
 
     # -- Load data config and resolve species --------------------------------
     species_specs = load_data_config(data_cfg_path, args.eval_species)
@@ -2837,8 +2873,9 @@ def main() -> None:
                     min_coverage=args.min_coverage,
                     usage_coord_base=0,
                     observed_conditions_only=args.observed_conditions_only,
+                    impute_unobserved_tissues=impute_unobserved,
                 )
-                
+
                 # Match conditions between model and data
                 if spec.get("cross_species", False):
                     # Cross-species: match against all model species' usage heads
@@ -3151,6 +3188,7 @@ def main() -> None:
                     tc_m = compute_tissue_contrast(
                         usage_per_cond, idx_to_label,
                         marker_floor=args.tissue_contrast_marker_floor,
+                        min_conditions=tc_min_conditions,
                     )
                     tissue_contrast_by_head[result_key] = tc_m
                     print_tissue_contrast_metrics(

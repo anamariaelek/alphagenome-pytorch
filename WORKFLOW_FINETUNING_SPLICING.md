@@ -179,7 +179,7 @@ For a given target input sequence length `INPUT_SEQ_LEN`, results for each `SPEC
 
 ## Unstranded datasets (Khrameeva, Brawand)
 
-The Khrameeva primate brain data (human, chimpanzee, bonobo, macaque; 10 brain regions) and the Brawand organ data (human, chimpanzee, bonobo, gorilla, orangutan, macaque, mouse; brain, cerebellum, heart, kidney, liver, testis) have one adult timepoint and come from unstranded Spliser runs (`Strand` = `?`). The converters cannot label those sites, so without extra steps the `intersect` site annotations are empty and every junction is put on the − strand. `slurm/jobs/prepare_unstranded.sh` handles this for each species; submit it through `prepare_khrameeva` or `prepare_brawand`:
+The Khrameeva primate brain data (human, chimpanzee, bonobo, macaque; 33 brain regions) and the Brawand organ data (human, chimpanzee, bonobo, gorilla, orangutan, macaque, mouse; brain, cerebellum, heart, kidney, liver, testis) have one adult timepoint and come from unstranded Spliser runs (`Strand` = `?`). The converters cannot label those sites, so without extra steps the `intersect` site annotations are empty and every junction is put on the − strand. `slurm/jobs/prepare_unstranded.sh` handles this for each species; submit it through `prepare_khrameeva` or `prepare_brawand`:
 
 1. `convert_splice_usage_to_parquet.py` as usual (underscores are dropped from tissue names, e.g. `CerebellarGreyMatter_14`).
 2. `shift_unstranded_usage.py --genome`: shifts left intron ends by −1 and sets `Label` from the strand of the junctions on that side. Strand comes from the intron dinucleotides (GT-AG/GC-AG/AT-AC → +, CT-AC/CT-GC/GT-AT → −; `scripts/splice_motifs.py`). Sites without a canonical junction get `None` and are ignored.
@@ -191,7 +191,10 @@ Outputs go to `data/{khrameeva,brawand}/<Species>/`. All genomes are Ensembl 115
 **Folds for the extended species.** In `results_orthologs_132kb_protein_coding`, `extend_folds_to_new_species.py` put almost every chimpanzee/bonobo/gorilla/orangutan gene that has a human ortholog into `valid` (fold0: ~4k train vs ~22k valid windows, most of them orthologs of human training genes). `borzoi_folds/resplit_new_species_by_human.py` moves each window to its human ortholog's split (genes without one keep theirs). The result, `results_orthologs_132kb_protein_coding_primates_resplit/<species>/fold0`, has 75/12/12 train/valid/test windows, the same as human. Only fold0 was rebuilt. The mouse fold BEDs are GRCm38, so mouse is not trained on Brawand.
 
 ```bash
+# Run prepare_khrameeva only after all 33 Spliser regions exist. Steps whose output exists are
+# skipped, so move data/khrameeva/<Species>/ and data_config_*.json aside before regenerating.
 slurm/submit.sh --cpu --mem 96G --time 08:00:00 --sbatch-arg --array=0-3 prepare_khrameeva
+slurm/submit.sh --cpu --mem 8G --time 00:10:00 prepare_khrameeva --configs-only
 slurm/submit.sh --cpu --mem 96G --time 08:00:00 --sbatch-arg --array=0-6 prepare_brawand
 slurm/submit.sh --cpu --mem 8G --time 00:10:00 prepare_brawand --configs-only
 
@@ -201,9 +204,11 @@ slurm/submit.sh --gpu-mem 80 --mem 32G --cpus 2 --time 48:00:00 finetune_splice 
 slurm/submit.sh --gpu-mem 80 --mem 32G --cpus 2 --time 48:00:00 finetune_splice configs/brawand_132kb.yaml
 # Khrameeva with junction loss
 slurm/submit.sh --gpu-mem 80 --mem 64G --cpus 4 --time 48:00:00 finetune_splice configs/khrameeva_hqpb_132kb_junctions.yaml
+# Brawand primates with junction loss
+slurm/submit.sh --gpu-mem 80 --mem 64G --cpus 4 --time 48:00:00 finetune_splice configs/brawand_132kb_junctions.yaml
 ```
 
-These datasets have no trajectories (one timepoint), so the configs drop `delta_mse`/`trajectory_pearson` and train on tissue specificity. `tissue_contrast` needs `tissue_contrast_min_conditions: 1` (default 2) to use one-vs-rest markers with one condition per tissue.
+These datasets have no trajectories (one timepoint), so the trajectory terms (`delta_mse`/`trajectory_pearson`) have no effect and the configs train on tissue specificity. `tissue_contrast` needs `tissue_contrast_min_conditions: 1` (default 2) to use one-vs-rest markers with one condition per tissue.
 
 `impute_unobserved_tissues: false` (with `observed_conditions_only: true`) trains only on observed (site, tissue) entries. By default, a tissue where a site has < 10 reads gets a synthetic usage-0 target. With one condition per tissue that is 55–64% of all usage targets here (about half the sites are observed in a single tissue). A genuinely skipped site in an expressed gene is still observed (Spliser Beta reads give usage ~0), so an unobserved tissue mostly means low expression. Imputing 0 there makes expression specificity look like splicing specificity to `tissue_contrast`: on the same smoke-test windows, the marker sites fell from 173 to 53 (Khrameeva) and from 438 to 57 (Brawand) without imputation. `evaluate_splice.py` still treats unobserved conditions as 0 in its metrics.
 

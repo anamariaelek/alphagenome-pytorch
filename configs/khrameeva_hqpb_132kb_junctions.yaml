@@ -2,10 +2,9 @@
 # LoRA fine-tuning on the Khrameeva primate brain dataset with junction loss.
 #
 # Species: human (h), macaque (q), chimpanzee (p = Pan troglodytes), bonobo (b).
-# Conditions: 10 brain regions x 1 adult timepoint per species (from usage.json)
-#   1aryVisualBA17_14, Amygdala_14, Caudate_14, CerebellarGreyMatter_14,
-#   CerebellarWhiteMatter_14, CorpusCallosumAnterior_14, DorsolateralPrefrontalBA9_14,
-#   Hippocampus_14, Hypothalamus_14, Thalamus_14
+# Conditions: every processed brain region x 1 adult timepoint per species, read from
+#   usage.json (all 33 Khrameeva regions), e.g.
+#   CerebellarGreyMatter_14, DorsolateralPrefrontalBA9_14, PrecuneusBA7_14
 # (region underscores are dropped, so tissue = text before the first "_" gives one
 #  tissue per region).
 #
@@ -152,7 +151,7 @@ junction_weight: 1.0
 max_junction_sites: 256
 junction_count_norm: cpm
 junction_replicate_agg: mean
-junction_init_metadata:        # DLPFC <- GTEx Frontal Cortex BA9; cerebellum <- cerebellum/cerebellar hemisphere
+junction_init_metadata:        # per-region track matching: JUNCTION_TISSUE_ALIASES in scripts/finetune_splice.py
   0: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/alphagenome_metadata_homo_sapiens.csv
 
 # ---------------------------------------------------------------------------

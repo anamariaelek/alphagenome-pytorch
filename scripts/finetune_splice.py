@@ -899,10 +899,35 @@ JUNCTION_TISSUE_ALIASES: dict[str, set[str]] = {
     "caudate": {"caudate nucleus"},
     "amygdala": {"amygdala"},
     "hypothalamus": {"hypothalamus"},
-    "1aryvisualba17": {"occipital lobe"},  # primary visual cortex is in the occipital lobe
-    "hippocampus": {"temporal lobe"},  # no hippocampus junction track exists
-    "thalamus": {"brain"},  # no closer junction track exists
-    "corpuscallosumanterior": {"brain"},  # no closer junction track exists
+    "hippocampus": {"ammon's horn"},  # hippocampus proper
+    "thalamus": {"diencephalon"},  # no thalamus track
+    "putamen": {"putamen"},
+    "nucleusaccumbens": {"nucleus accumbens"},
+    "substantianigra": {"substantia nigra"},
+    # cortical areas -> the track of their lobe (or cortex)
+    "1aryvisualba17": {"occipital lobe"},
+    "2aryvisualba1819": {"occipital lobe"},
+    "1aryauditoryba4142": {"temporal lobe"},
+    "2aryauditoryba22": {"temporal lobe"},
+    "inferiortemporalba20": {"temporal lobe"},
+    "entorhinalcortex": {"temporal lobe"},
+    "1arymotorba4": {"frontal cortex"},
+    "premotorba6": {"frontal cortex"},
+    "prefrontalba10": {"frontal cortex"},
+    "orbitofrontalba11": {"frontal cortex"},
+    "ventrolateralprefrontalba44": {"frontal cortex"},
+    "1arysomatosensoryba312": {"parietal lobe"},
+    "precuneusba7": {"parietal lobe"},
+    "supramarginalba40": {"parietal lobe"},
+    "cingulateanteriorba24": {"anterior cingulate cortex"},
+    "cingulateanteriorba32": {"anterior cingulate cortex"},
+    # no closer junction track exists
+    "cingulateposteriorba31": {"brain"},
+    "insularposteriorcortex": {"brain"},
+    "globuspallidus": {"brain"},
+    "internalcapsule": {"brain"},
+    "corpuscallosumanterior": {"brain"},
+    "corpuscallosumposterior": {"brain"},
     "midbrain": {"midbrain", "brain"},  # human has no midbrain junction tracks
     "heart": {"heart", "heart left ventricle", "heart right ventricle"},
     "liver": {"liver", "right lobe of liver", "left lobe of liver"},
