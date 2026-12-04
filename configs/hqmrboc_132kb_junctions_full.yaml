@@ -15,9 +15,8 @@
 #   - epochs 10: cosine decays to 0 at the end of epoch 10 (~6.9k optimizer steps)
 #   - early_stopping_patience 3, checkpoint_every_steps 100 (mid-epoch resume)
 #
-# tissue_contrast is the current two-sided loss (as in the tiss2 runs). The junction
-# LoRA run (..._tiss_jx_...) may have used the older one-sided version, so compare
-# against it with that in mind.
+# tissue_contrast is the two-sided loss, as in the junction LoRA run and the tiss2 runs
+# (the junction run names say just "tiss"; the run name matches the LoRA one).
 #
 # Resources: like hqmrboc_132kb_full.yaml plus the junction heads/targets. On a HoreKa 2
 # GB200 the non-junction run takes ~0.21 s per micro-batch (~4 h/epoch); expect
@@ -250,7 +249,7 @@ log_every: 10
 # Output / checkpointing
 # ---------------------------------------------------------------------------
 output_dir: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/models/
-run_name: full_emb_traj_tiss2_jx_hqmrboc_132kb     # defaults to timestamp
+run_name: full_emb_traj_tiss_jx_hqmrboc_132kb      # defaults to timestamp
 save_every: 1
 checkpoint_every_steps: 100     # mid-epoch checkpoint_step.pth (overwritten)
 early_stopping_patience: 3      # stop after 3 epochs without a new best val_loss
