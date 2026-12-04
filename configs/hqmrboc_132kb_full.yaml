@@ -9,9 +9,9 @@
 # tissue_contrast), 1-epoch BCE-only trajectory warm-up, seed, effective batch
 # 192. The LoRA run used batch 3 x accumulation 64 (--batch-size 3
 # --gradient-accumulation-steps 64, overriding the 6 x 32 in hqmrboc_132kb.yaml;
-# see its config.json); this run uses 6 x 32 (same effective batch, fewer and
-# larger micro-batches; est. ~54 GB peak, fits H100 94 GB and H200 141 GB). The
-# pilots and the GB10 timings below were at batch 3.
+# see its config.json); this run uses the same 3 x 64 (6 x 32 was considered
+# but not used: on a GB200 the run is GPU-bound at ~16.7 s per optimizer step, about 4 h
+# per epoch, so a larger micro-batch would gain little).
 # (data/<Species>/ in that run's config.json is now data/cardoso_moreira/<Species>/,
 # the same files.)
 #
@@ -184,8 +184,8 @@ train_species_embeddings: true
 # Optimiser
 # ---------------------------------------------------------------------------
 epochs: 10                        # cosine schedule length; changing it mid-run reshapes the LR curve
-batch_size: 6                     # keep fixed for the whole run: step checkpoints refuse a different batch/accum
-gradient_accumulation_steps: 32   # effective batch = batch_size * accum * gpus = 192 (as the LoRA run)
+batch_size: 3                     # keep fixed for the whole run: step checkpoints refuse a different batch/accum
+gradient_accumulation_steps: 64   # effective batch = batch_size * accum * gpus = 192 (as the LoRA run)
 lr: 2.0e-5
 head_lr_mult: 10                 # usage/junction heads at lr x 10 = 2e-4 (see header)
 weight_decay: 0.1
