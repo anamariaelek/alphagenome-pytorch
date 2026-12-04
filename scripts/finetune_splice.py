@@ -196,6 +196,10 @@ DEFAULTS = {
     # LR multiplier for the newly initialised usage/junction heads (1 = same lr as
     # the rest; useful in mode=full, where lr is small for the pretrained trunk)
     "head_lr_mult": 1.0,
+    # LR multiplier for the junction heads only (None = same as head_lr_mult). The
+    # junction heads can start from pretrained tracks (junction_init_metadata), unlike
+    # the randomly initialised usage heads, so they may want a smaller one.
+    "junction_head_lr_mult": None,
     # Truncate every epoch to N optimizer steps (0 = full epochs). For short pilot
     # runs: the sampler reshuffles per epoch, so each truncated epoch sees fresh windows.
     "max_steps_per_epoch": 0,
@@ -481,7 +485,14 @@ def parse_args() -> argparse.Namespace:
         "--head-lr-mult",
         type=float,
         default=DEFAULTS["head_lr_mult"],
-        help="LR multiplier for the newly initialised splice usage/junction heads",
+        help="LR multiplier for the newly initialised splice usage heads (and the junction "
+        "heads, unless --junction-head-lr-mult is given)",
+    )
+    train_grp.add_argument(
+        "--junction-head-lr-mult",
+        type=float,
+        default=DEFAULTS["junction_head_lr_mult"],
+        help="LR multiplier for the splice junction heads only (default: same as --head-lr-mult)",
     )
     train_grp.add_argument(
         "--max-steps-per-epoch",
@@ -666,6 +677,7 @@ def parse_args() -> argparse.Namespace:
         "max_grad_norm",
         "num_workers",
         "head_lr_mult",
+        "junction_head_lr_mult",
         "max_steps_per_epoch",
         "checkpoint_every_steps",
         "early_stopping_patience",
@@ -1410,6 +1422,47 @@ def create_model(
 # Main
 # =============================================================================
 
+def build_param_groups(
+    model: nn.Module,
+    trainable_params: list,
+    lr: float,
+    head_lr_mult: float = 1.0,
+    junction_head_lr_mult: float | None = None,
+) -> tuple[Any, str | None]:
+    """AdamW param groups: trunk at ``lr``, splice usage heads at ``lr * head_lr_mult``,
+    junction heads at ``lr * junction_head_lr_mult`` (None = same as ``head_lr_mult``).
+
+    Group 0 is always the trunk, so the logged lr is the trunk's. When the junction
+    multiplier equals the usage one, junction heads share the usage-head group, i.e. the
+    same two-group layout as before ``junction_head_lr_mult`` existed (keeps optimizer
+    state of earlier runs resumable). Returns ``(trainable_params, None)`` unchanged when
+    every multiplier is 1, else ``(groups, description)``.
+    """
+    jx_mult = head_lr_mult if junction_head_lr_mult is None else junction_head_lr_mult
+    if head_lr_mult == 1.0 and jx_mult == 1.0:
+        return trainable_params, None
+
+    def _ids(name: str) -> set[int]:
+        mod = getattr(model, name, None)
+        return {id(p) for p in mod.parameters()} if mod is not None else set()
+
+    usage_ids, jx_ids = _ids("splice_sites_usage_head"), _ids("splice_sites_junction_head")
+    if jx_mult == head_lr_mult:
+        spec = [(head_lr_mult, usage_ids | jx_ids, "usage/junction heads")]
+    else:
+        spec = [(head_lr_mult, usage_ids, "usage heads"), (jx_mult, jx_ids, "junction heads")]
+    claimed = set().union(*(ids for _, ids, _ in spec))
+    groups = [{"params": [p for p in trainable_params if id(p) not in claimed], "lr": lr}]
+    desc = []
+    for mult, ids, label in spec:
+        ps = [p for p in trainable_params if id(p) in ids]
+        if not ps and len(spec) > 1:
+            continue
+        groups.append({"params": ps, "lr": lr * mult})
+        desc.append(f"{lr * mult:.2e} (x{mult:g}) for {sum(p.numel() for p in ps):,} {label} params")
+    return groups, "; ".join(desc) + f"; trunk LR: {lr:.2e}"
+
+
 def main() -> None:
     """Main training function."""
 
@@ -1534,25 +1587,13 @@ def main() -> None:
         )
         print(f"Distillation: {distiller.describe()}")
 
-    # Optimizer. With head_lr_mult != 1 the newly initialised usage/junction heads
-    # get their own param group at lr * head_lr_mult (group 0 stays the trunk, so
-    # the logged lr is the trunk's).
-    param_groups: Any = trainable_params
-    if args.head_lr_mult != 1.0:
-        head_ids: set[int] = set()
-        for mod_name in ("splice_sites_usage_head", "splice_sites_junction_head"):
-            mod = getattr(model_module, mod_name, None)
-            if mod is not None:
-                head_ids |= {id(p) for p in mod.parameters()}
-        head_group = [p for p in trainable_params if id(p) in head_ids]
-        rest_group = [p for p in trainable_params if id(p) not in head_ids]
-        param_groups = [
-            {"params": rest_group, "lr": args.lr},
-            {"params": head_group, "lr": args.lr * args.head_lr_mult},
-        ]
-        print(f"Head LR: {args.lr * args.head_lr_mult:.2e} (x{args.head_lr_mult:g}) for "
-              f"{sum(p.numel() for p in head_group):,} usage/junction head params; "
-              f"trunk LR: {args.lr:.2e}")
+    # Optimizer: trunk at lr, usage/junction heads at their multipliers.
+    param_groups, lr_desc = build_param_groups(
+        model_module, trainable_params, args.lr,
+        head_lr_mult=args.head_lr_mult, junction_head_lr_mult=args.junction_head_lr_mult,
+    )
+    if lr_desc:
+        print(f"Head LR: {lr_desc}")
     optimizer = torch.optim.AdamW(
         param_groups,
         lr=args.lr,
@@ -1671,6 +1712,7 @@ def main() -> None:
         "warmup_steps": args.warmup_steps,
         "lr_schedule": args.lr_schedule,
         "head_lr_mult": args.head_lr_mult,
+        "junction_head_lr_mult": args.junction_head_lr_mult,
         "max_steps_per_epoch": args.max_steps_per_epoch,
         "checkpoint_every_steps": args.checkpoint_every_steps,
         "early_stopping_patience": args.early_stopping_patience,

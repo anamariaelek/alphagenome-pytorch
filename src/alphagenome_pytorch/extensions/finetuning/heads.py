@@ -5,7 +5,9 @@ Provides factory functions to create fine-tuning heads:
 - :func:`create_splice_classification_finetuning_head` for splice-site
   classification (5-class softmax).
 - :func:`create_splice_usage_finetuning_head` for per-condition splice-site
-  usage prediction (sigmoid, n_conditions outputs).
+  usage prediction (sigmoid, n_conditions outputs); with ``stranded=True`` a
+  :class:`StrandMergedSpliceUsageHead`, which can start from pretrained usage
+  tracks (:func:`usage_track_rows`, :func:`init_usage_head_from_pretrained`).
 - :func:`create_splice_junction_finetuning_head` for per-condition splice
   junction read counts (donor × acceptor pairs).
 """
@@ -160,9 +162,133 @@ def create_splice_classification_finetuning_head(
     )
 
 
+class StrandMergedSpliceUsageHead(SpliceSitesUsageHead):
+    """Unstranded per-condition usage from a + and a - strand output per condition.
+
+    The pretrained usage head is stranded: each track has a + and a - output, and
+    at a site only the output of the site's strand is non-zero (the other one
+    predicts ~0.002). Unstranded data (e.g. Brawand, one usage per site and
+    tissue) needs one value per condition, and no single linear output can copy a
+    pretrained track on both strands (the mean of the two rows' logits predicts
+    ~0.07 where the track predicts ~0.6). This head therefore keeps both strand
+    outputs (``conv`` has ``2 * n_conditions`` channels: all + outputs, then all -
+    outputs) and merges them as the probability that either is used::
+
+        p = 1 - (1 - sigmoid(l+)) * (1 - sigmoid(l-))
+
+    which is the pretrained strand-matched usage when the opposite-strand output
+    is ~0. It returns the same keys as :class:`SpliceSitesUsageHead` with
+    ``n_conditions`` channels; ``logits`` is logit(p), so losses on logits work
+    unchanged. Initialise it from pretrained tracks with
+    :func:`init_usage_head_from_pretrained`.
+    """
+
+    def __init__(self, n_conditions: int, num_organisms: int = 1, in_channels: int = TRUNK_DIM):
+        super().__init__(
+            in_channels=in_channels,
+            num_output_tracks=2 * n_conditions,
+            num_organisms=num_organisms,
+        )
+        self.n_conditions = n_conditions
+        self.num_output_tracks = n_conditions
+        self.register_buffer(
+            "track_mask", torch.ones(num_organisms, n_conditions, dtype=torch.bool), persistent=False,
+        )
+
+    def forward(self, embeddings_1bp, organism_index, channels_last=True):
+        n = self.n_conditions
+        raw = self.conv(embeddings_1bp, organism_index).float()  # (B, 2n, S)
+        # log(1 - p) = log(1 - u+) + log(1 - u-), computed in float32 for stability
+        log_q = torch.nn.functional.logsigmoid(-raw[:, :n]) + torch.nn.functional.logsigmoid(-raw[:, n:])
+        log_q = log_q.clamp(max=-1e-7)  # p > 0, so logit(p) stays finite
+        logits_ncl = torch.log(-torch.expm1(log_q)) - log_q  # logit(p) = log p - log(1 - p)
+        if channels_last:
+            logits = logits_ncl.transpose(1, 2)
+            mask = self.track_mask[organism_index][:, None, :]
+        else:
+            logits = logits_ncl
+            mask = self.track_mask[organism_index][:, :, None]
+        return {
+            "logits": logits,
+            "predictions": torch.sigmoid(logits),
+            "track_mask": mask,
+        }
+
+
+def init_usage_head_from_pretrained(
+    head: StrandMergedSpliceUsageHead,
+    pretrained_state: dict[str, torch.Tensor],
+    track_rows: dict[int, tuple[int, int]],
+    organism_init: dict[int, int] | None = None,
+) -> list[int]:
+    """Copy pretrained usage-track rows into a :class:`StrandMergedSpliceUsageHead`.
+
+    Args:
+        head: the head to initialise (in place).
+        pretrained_state: the pretrained ``splice_sites_usage_head.`` weights with
+            that prefix removed (``conv.weight`` (organisms, 734, C), ``conv.bias``).
+        track_rows: condition index → (+ row, - row) in the pretrained head.
+            Conditions without an entry keep their random initialisation.
+        organism_init: new organism → pretrained organism (default: identity, or
+            pretrained organism 0 beyond the pretrained organisms).
+
+    Returns:
+        The condition indices that were initialised.
+    """
+    w, b = pretrained_state["conv.weight"], pretrained_state["conv.bias"]
+    n = head.n_conditions
+    with torch.no_grad():
+        for org in range(head.conv.weight.shape[0]):
+            src = (organism_init or {}).get(org, org)
+            if src >= w.shape[0]:
+                src = 0
+            for cond, (plus, minus) in track_rows.items():
+                head.conv.weight[org, cond] = w[src, plus]
+                head.conv.weight[org, n + cond] = w[src, minus]
+                head.conv.bias[org, cond] = b[src, plus]
+                head.conv.bias[org, n + cond] = b[src, minus]
+    return sorted(track_rows)
+
+
+def usage_track_rows(
+    condition_labels: dict[str, int],
+    tissue_tracks: dict[str, str],
+    metadata_csv: str,
+) -> dict[int, tuple[int, int]]:
+    """Condition index → (+ row, - row) of the pretrained usage head, by track name.
+
+    Args:
+        condition_labels: ``{"Testis_14": 5, ...}`` (tissue = the part before the
+            last ``_``, matched case-insensitively against *tissue_tracks*).
+        tissue_tracks: tissue → pretrained usage track name (the metadata CSV's
+            ``name``, e.g. ``"usage_UBERON:0000473 gtex Testis polyA plus RNA-seq"``).
+        metadata_csv: AlphaGenome track metadata (``alphagenome_metadata_<organism>.csv``);
+            its first column is the row in the pretrained usage head.
+
+    Raises:
+        ValueError: a configured track name is not in the metadata on both strands.
+    """
+    import pandas as pd
+
+    meta = pd.read_csv(metadata_csv)
+    meta = meta[meta["output_type"].astype(str).str.contains("SPLICE_SITE_USAGE")]
+    row = {(n, s): int(i) for i, n, s in zip(meta.iloc[:, 0], meta["name"], meta["strand"])}
+    tracks = {k.lower(): v for k, v in tissue_tracks.items()}
+    out: dict[int, tuple[int, int]] = {}
+    for cond_name, cond_idx in condition_labels.items():
+        name = tracks.get(cond_name.rsplit("_", 1)[0].lower())
+        if name is None:
+            continue
+        if (name, "+") not in row or (name, "-") not in row:
+            raise ValueError(f"usage track {name!r} (condition {cond_name}) not in {metadata_csv} on both strands")
+        out[int(cond_idx)] = (row[(name, "+")], row[(name, "-")])
+    return out
+
+
 def create_splice_usage_finetuning_head(
     n_conditions: int,
     num_organisms: int = 1,
+    stranded: bool = False,
 ) -> SpliceSitesUsageHead:
     """Create a :class:`~alphagenome_pytorch.heads.SpliceSitesUsageHead` with
     a dataset-specific number of conditions for fine-tuning.
@@ -174,6 +300,9 @@ def create_splice_usage_finetuning_head(
     Args:
         n_conditions: Number of output conditions.
         num_organisms: Number of organisms (default: 1 for fine-tuning).
+        stranded: build a :class:`StrandMergedSpliceUsageHead` (a + and a -
+            output per condition, merged), which can start from pretrained
+            usage tracks. The config key ``usage_head_stranded`` records it.
 
     Returns:
         Configured :class:`~alphagenome_pytorch.heads.SpliceSitesUsageHead`.
@@ -181,6 +310,8 @@ def create_splice_usage_finetuning_head(
     Example:
         >>> head = create_splice_usage_finetuning_head(n_conditions=62)
     """
+    if stranded:
+        return StrandMergedSpliceUsageHead(n_conditions, num_organisms=num_organisms)
     return SpliceSitesUsageHead(
         in_channels=TRUNK_DIM,
         num_output_tracks=n_conditions,

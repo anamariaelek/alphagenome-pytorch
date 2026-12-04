@@ -420,7 +420,8 @@ effects (shared with apes: 3 vs 39; absent in human: 692 vs 230) are well outsid
   lower them; if it still forgets, raise them.
 - **Usage and junction distillation constrain only the trunk**, through frozen pretrained heads. The new usage
   and junction heads are free. This is deliberate: the pretrained tracks are not the new tissues, and only the
-  shared representation should be preserved.
+  shared representation should be preserved. It also means the usage distillation cannot keep the new usage
+  heads' response to sequence differences; see Section 11.
 - **Junction tissues are subsampled** (32 of 367 per batch), which makes the term noisy per batch but unbiased
   over training.
 - **Model selection.** `best_model.pth` is chosen on a validation loss that includes distillation; for
@@ -428,3 +429,59 @@ effects (shared with apes: 3 vs 39; absent in human: 692 vs 230) are well outsid
 - **Not done:** caching teacher predictions (equivalent without augmentation; Section 2), distilling the genomic
   tracks (the run trains no genomic-track heads), and a log-only mode (computing the distillation terms with weight
   0 to measure forgetting in a run without distillation).
+
+## 11. Usage heads started from the pretrained usage tracks (2026-12-05)
+
+**Why.** In the quick runs, distillation keeps the pretrained splice-site probabilities but not the way usage
+predictions respond to sequence differences between orthologs (archaic_hominin_splicing deck
+`ag_gains_distill_quick.md`, slide 9: 59% sign agreement with measured human − ape usage differences, against 67%
+for the pretrained model). Raising `distill_usage_weight` to 100 held the trunk 10× closer to the teacher (usage
+distillation term 0.0001 against 0.0011) and left this at 59%. So the trunk is not where it is lost. The new
+per-species usage heads are: they start from random weights, no distillation term reaches them, and they learn
+their response to sequence differences from Brawand alone. The classification and junction heads, in contrast,
+start from the pretrained heads.
+
+**What.** With `usage_head_init_tracks` in the config, each species' usage head is a
+`StrandMergedSpliceUsageHead` (`extensions/finetuning/heads.py`) and starts from one pretrained usage track per
+tissue:
+
+- The pretrained head is stranded (each track has a + and a − output, rows `i` and `i + 367`). At a site only the
+  site's strand is non-zero; the opposite-strand output predicts about 0.002. Brawand usage is unstranded, and
+  no single linear output reproduces a track on both strands. Measured with the pretrained model on 40 human
+  validation windows (1,260 annotated sites × 6 tissues), against the strand-matched track:
+
+  | unstranded output started from | r | mean usage (track: 0.64) |
+  |---|---|---|
+  | the + row | 0.44 | 0.31 |
+  | the − row | 0.48 | 0.34 |
+  | the mean of both rows | 0.63 | 0.07 |
+  | **+ and − outputs, merged** | **1.000** | **0.64** |
+
+- So the head keeps a + and a − output per condition, copied from the track's two rows (weights and bias, per
+  organism through `organism_embedding_init`), and merges them as p = 1 − (1 − u₊)(1 − u₋). It returns
+  logit(p) as `logits`, so the usage loss and all inference code are unchanged.
+- **Tracks:** for each Brawand tissue, the AlphaGenome track whose usage best follows measured Brawand usage
+  across tissues within sites (archaic_hominin_splicing `tables/04_alphagenome_usage_tracks/selected_tracks.csv`,
+  `scripts/04.7_benchmark_usage_tracks.py`, Supplementary Methods Fig. 4): Brain ← GTEx Brain_Cortex,
+  Cerebellum ← GTEx Brain_Cerebellum, Heart ← GTEx Heart_Left_Ventricle, Kidney ← ENCODE kidney (polyA+),
+  Liver ← GTEx Liver, Testis ← GTEx Testis. Rows are looked up by name in `usage_init_metadata` (default
+  `junction_init_metadata`). Tissues without a track keep a random start.
+- **Checkpoints:** `config.json` records `usage_head_stranded` and `usage_head_init_tracks`; `build_model`
+  (`evaluate_splice.py`, used by archaic_hominin_splicing) and `load_model_for_inference` rebuild the stranded
+  head from `usage_head_stranded`. Older checkpoints (no key) load as before.
+- **Tests:** `tests/unit/test_usage_head_init.py` (row lookup, copying, merge, extreme logits, gradients). A
+  3-step run on kaessmannserver trained, validated, saved, and reloaded with both loaders (identical outputs).
+
+**Starting loss.** The started head is on the pretrained (GTEx) usage scale, not Brawand's: in the 3-step test the
+first-step BCE was 1.04, against about 0.8 for a random start. Training adjusts the scale; whether it keeps the
+response to sequence differences while doing so is what the quick runs test.
+
+**Quick runs** (same subset, seed and settings as Section 9):
+
+| config | run | pair with |
+|---|---|---|
+| `brawand_132kb_junctions_distill_usageinit_quick.yaml` | `lora_64_emb_tiss_obs_jx_distill_usageinit_brawand_132kb_quick` | distillation run (all weights 1) |
+| `brawand_132kb_junctions_usageinit_quick.yaml` | `lora_64_emb_tiss_obs_jx_usageinit_brawand_132kb_quick` | control (no distillation) |
+
+Evaluate with Step 12 (`slurm/run_quick_train_eval.sh`) and, for the question that motivated them, the paired
+ortholog prediction (archaic_hominin_splicing Step 13 (c), 08.13 + 08.14).

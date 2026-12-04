@@ -33,9 +33,9 @@
 #     (10 x ~693 = ~6.9k optimizer steps). The LoRA run had epochs: 20 but its
 #     job stopped in epoch 8; its best_model is epoch 7, at lr still 0.8 x peak.
 #
-# No early stopping exists in finetune_splice.py: all epochs run, best_model.pth
-# is the lowest-val_loss epoch, epoch_NN.pth is saved every epoch (~5 GB each with
-# the AdamW state -> ~55 GB for 10 epochs + best_model).
+# early_stopping_patience 3: stops after 3 epochs without a new best val_loss.
+# best_model.pth is the lowest-val_loss epoch, epoch_NN.pth is saved every epoch
+# (~5 GB each with the AdamW state -> ~55 GB for 10 epochs + best_model).
 #
 # checkpoint_every_steps: 100 writes checkpoint_step.pth (~5 GB, overwritten) about
 # every 1-1.5 h; resume: auto continues mid-epoch from it, so a killed or timed-out
@@ -43,9 +43,9 @@
 #
 # Timing: ~47 h/epoch on sasselab11 (GB10, 3.65 s per micro-batch of 3) -> ~20 days for
 # 10 epochs, so the full run goes to HoreKa 2; sasselab11 is for the pilot sweep
-# (slurm/run_full_pilot_sweep.sh). Peak GPU memory ~30 GB at batch 3 (GB10 smoke test),
-# so H100 94 GB is enough; H200 is fine too. Est. ~10-15 h/epoch -> 10 epochs in
-# ~4-6 days = three chained 48 h jobs.
+# (slurm/run_full_pilot_sweep.sh). Peak GPU memory ~30 GB at batch 3 (GB10 smoke test).
+# Measured on a HoreKa 2 GB200 (gpu-b200, ARM; needs AG_CONDA_SH/AG_CONDA_ENV pointing
+# at the aarch64 env): 0.21 s per micro-batch -> ~4 h/epoch, 10 epochs ~40 h.
 #
 # HoreKa 2 (AG_CLUSTER=horeka2; code clone outside ~/sds, so sync these changes to it):
 #   slurm/stage_inputs.sh configs/hqmrboc_132kb_full.yaml

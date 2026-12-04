@@ -764,6 +764,7 @@ def build_model(cfg: dict, ckpt: dict, device: torch.device, logger: logging.Log
             head = create_splice_usage_finetuning_head(
                 n_conditions=n_cond,
                 num_organisms=num_organisms,
+                stranded=bool(cfg.get("usage_head_stranded", False)),
             )
             usage_heads_modules[str(org_idx)] = head
     

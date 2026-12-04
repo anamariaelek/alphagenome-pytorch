@@ -1,25 +1,39 @@
 # =============================================================================
-# Full fine-tuning (all ~495M parameters, no LoRA) counterpart of
+# Full fine-tuning (all parameters, no LoRA) counterpart of
 # hqmrboc_132kb_junctions.yaml: same 7 species, data, loss weights
 # (bce 1 / delta_mse 5 / trajectory_pearson 5 / tissue_contrast 5) and junction
-# loss. Only the training mode and optimiser settings differ:
+# loss. Optimiser settings follow hqmrboc_132kb_full.yaml (see its header for the
+# sasselab11 pilot sweep they come from):
 #   - mode: full; lora_* / train_components are ignored and removed here
 #   - batch 3 x accumulation 64 = effective 192, the same as the junction LoRA run
 #     (lora_64_emb_traj_tiss_jx_hqmrboc_132kb was run with batch 3 x 64)
 #   - lr 2e-5 (all weights move, vs 1e-4 for LoRA adapters), warmup 500 steps
-#   - 8 epochs: cosine decays to 0 at the end of epoch 8 (~5.5k optimizer steps)
+#   - head_lr_mult 10: the randomly initialised usage heads train at 2e-4
+#   - junction_head_lr_mult 1: the junction heads start from tissue-matched pretrained
+#     RNA-seq tracks (junction_init_metadata), so they stay at the trunk lr 2e-5 instead
+#     of x10 (the pilot sweep had no junction heads, so their best lr is untested)
+#   - epochs 10: cosine decays to 0 at the end of epoch 10 (~6.9k optimizer steps)
+#   - early_stopping_patience 3, checkpoint_every_steps 100 (mid-epoch resume)
 #
-# Resources (measured trunk memory on a 3090 + the junction LoRA run's timings):
-#   GPU memory ~9 GiB static (fp32 weights + grads + AdamW) + ~9-15 GiB/sample
-#   -> ~40-55 GiB at batch 3. Use H100 80GB or H200.
-#   ~1.6-1.8x the LoRA time per batch -> ~15-18 h per epoch on one H100/H200.
-#   Checkpoints ~6 GB each (weights + AdamW state).
+# tissue_contrast is the current two-sided loss (as in the tiss2 runs). The junction
+# LoRA run (..._tiss_jx_...) may have used the older one-sided version, so compare
+# against it with that in mind.
 #
-# HoreKa 2 (AG_CLUSTER=horeka2):
+# Resources: like hqmrboc_132kb_full.yaml plus the junction heads/targets. On a HoreKa 2
+# GB200 the non-junction run takes ~0.21 s per micro-batch (~4 h/epoch); expect
+# somewhat more with junctions, so 10 epochs should fit in one or two 48 h jobs.
+# Checkpoints ~5-6 GB each (weights + AdamW state).
+#
+# HoreKa 2 (AG_CLUSTER=horeka2), gpu-b200 (ARM: needs the aarch64 conda env):
 #   slurm/stage_inputs.sh configs/hqmrboc_132kb_junctions_full.yaml
-#   slurm/submit.sh --partition gpu-h200 --mem 64G --cpus 8 --time 48:00:00 \
-#       finetune_splice configs/hqmrboc_132kb_junctions_full.yaml
-#   (resume: auto, so resubmitting the same command continues from the last epoch)
+#   export AG_CONDA_SH=$HOME/miniforge3-aarch64/etc/profile.d/conda.sh
+#   export AG_CONDA_ENV=alphagenome_pytorch_genomicsxai_aarch64
+#   for i in 1 2; do
+#     slurm/submit.sh --partition gpu-b200 --mem 64G --cpus 8 --time 48:00:00 \
+#         --name ft-full-tiss2-jx --sbatch-arg --dependency=singleton \
+#         finetune_splice configs/hqmrboc_132kb_junctions_full.yaml
+#   done
+#   (resume: auto, so each job continues from the latest epoch/step checkpoint)
 #
 # CLI flags always override values set here.
 # =============================================================================
@@ -152,10 +166,12 @@ train_species_embeddings: true
 # ---------------------------------------------------------------------------
 # Optimiser
 # ---------------------------------------------------------------------------
-epochs: 8                        # cosine schedule length; changing it mid-run reshapes the LR curve
-batch_size: 3
+epochs: 10                       # cosine schedule length; changing it mid-run reshapes the LR curve
+batch_size: 3                     # keep fixed for the whole run: step checkpoints refuse a different batch/accum
 gradient_accumulation_steps: 64   # effective batch = batch_size * accum * gpus = 192
 lr: 2.0e-5
+head_lr_mult: 10                 # usage heads at lr x 10 = 2e-4
+junction_head_lr_mult: 1         # junction heads (pretrained-initialised) at lr = 2e-5
 weight_decay: 0.1
 warmup_steps: 500
 lr_schedule: cosine              # cosine | constant
@@ -231,11 +247,13 @@ wandb_project: alphagenome-splice
 log_every: 10
 
 # ---------------------------------------------------------------------------
-# Output / checkpoin1ting
+# Output / checkpointing
 # ---------------------------------------------------------------------------
 output_dir: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/models/
-run_name: full_emb_traj_tiss_jx_hqmrboc_132kb      # defaults to timestamp
+run_name: full_emb_traj_tiss2_jx_hqmrboc_132kb     # defaults to timestamp
 save_every: 1
+checkpoint_every_steps: 100     # mid-epoch checkpoint_step.pth (overwritten)
+early_stopping_patience: 3      # stop after 3 epochs without a new best val_loss
 
 # Resume: path to checkpoint, or "auto" to find latest in output_dir
 resume: auto

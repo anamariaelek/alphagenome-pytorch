@@ -191,6 +191,7 @@ def load_model_for_inference(checkpoint_path, device, strict=True, config_path=N
                 usage_heads[int(org_idx)] = create_splice_usage_finetuning_head(
                     n_conditions=int(num_conditions),
                     num_organisms=num_organisms,
+                    stranded=bool(cfg.get("usage_head_stranded", False)),
                 )
         
         # Store as ModuleDict in model.splice_sites_usage_head
