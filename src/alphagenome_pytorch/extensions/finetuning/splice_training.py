@@ -50,7 +50,7 @@ import time
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 import torch.distributed as dist
@@ -87,6 +87,12 @@ class SpliceTrainMetrics:
     usage_trajectory_rmse: float | None = None  # literal true-vs-pred RMSE (level + magnitude)
     usage_tissue_contrast_loss: float | None = None
     junction_loss: float = 0.0
+    # Distillation from the frozen pretrained model (see splice_distill.py);
+    # distill_loss is weighted (as added to loss), the parts are unweighted.
+    distill_loss: float = 0.0
+    distill_cls_loss: float = 0.0
+    distill_usage_loss: float = 0.0
+    distill_junction_loss: float = 0.0
     species_metrics: dict[int, dict[str, float]] = field(default_factory=dict)
     n_batches: int = 0
     n_usage_valid_pairs: int = 0  # total (position, condition) pairs with observed usage
@@ -189,8 +195,27 @@ def train_epoch_splice(
     junction_weight: float = 0.0,
     max_consecutive_nonfinite: int = 200,
     tissue_contrast_min_conditions: int = 2,
+    distiller: Any = None,
+    start_batch: int = 0,
+    max_steps: int = 0,
+    on_optimizer_step: "Callable[[int, int], None] | None" = None,
 ) -> SpliceTrainMetrics:
     """Train the splice classification and usage heads for one epoch.
+
+    Mid-epoch resume / truncated epochs:
+
+    * ``start_batch``: number of batches of this epoch already trained on (a
+      multiple of ``accumulation_steps``). The loader must already skip them
+      (``SpeciesGroupedSampler.skip_next_batches``); this only offsets the batch
+      and optimizer-step counters so accumulation windows and logging line up.
+    * ``max_steps``: stop the epoch after this many optimizer steps (0 = full epoch).
+    * ``on_optimizer_step(step, batches_done)``: called after every optimizer step,
+      e.g. to write a mid-epoch checkpoint. ``batches_done`` counts from the start of
+      the epoch (including ``start_batch``).
+
+    ``distiller`` (a :class:`~alphagenome_pytorch.extensions.finetuning.\
+splice_distill.SpliceDistiller`, optional) adds a distillation loss towards the
+    frozen pretrained model's predictions on the same windows, to limit forgetting.
 
     Batches with a non-finite loss are dropped (counted in the log line as
     ``nonfinite_dropped``); ``max_consecutive_nonfinite`` of them in a row (0 to
@@ -246,6 +271,8 @@ def train_epoch_splice(
         :class:`SpliceTrainMetrics` with averaged losses and accuracies.
     """
     model.train()
+    if distiller is not None:
+        distiller.train()
     if isinstance(usage_head, dict):
         for h in usage_head.values():
             h.train()
@@ -270,7 +297,7 @@ def train_epoch_splice(
     n_usage_tcorr_batches = 0
     n_usage_trmse_batches = 0
     n_usage_tcontrast_batches = 0
-    step = 0
+    step = start_batch // max(accumulation_steps, 1)
     amp_device = device.type if hasattr(device, "type") else str(device).split(":")[0]
     amp_enabled = use_amp and amp_device == "cuda"
     amp_dtype = _amp_dtype(amp_device)
@@ -303,7 +330,9 @@ def train_epoch_splice(
     step_start  = time.perf_counter()
 
     recent_batch_times = []  # Track recent batch times for rolling average
-    for batch_idx, batch in enumerate(train_loader):
+    for batch_idx, batch in enumerate(train_loader, start=start_batch):
+        if max_steps > 0 and step >= max_steps:
+            break
         batch_start = time.perf_counter()
         seq = batch["sequence"].to(device)
         org_idx = batch["organism_index"].to(device)
@@ -320,6 +349,11 @@ def train_epoch_splice(
         # Single-GPU mode
         with nullcontext():
             with autocast(amp_device, dtype=amp_dtype, enabled=amp_enabled):
+                # Frozen-teacher targets first (no grad), so only their small
+                # outputs are alive during the student's forward/backward.
+                distill_targets = (
+                    distiller.teacher_targets(seq, org_idx, batch) if distiller is not None else None
+                )
                 # Run trunk (encoder + transformer + decoder) to get 1 bp embeddings
                 outputs = model.forward(
                     seq, org_idx,
@@ -374,6 +408,16 @@ def train_epoch_splice(
                 if junction_weight > 0:
                     junction_loss_val = _junction_loss(junction_head, emb_1bp, org_idx, batch, device)
                     total_loss = total_loss + junction_weight * junction_loss_val
+
+                # ── Distillation towards the frozen pretrained model (optional) ──
+                distill_loss_val = torch.tensor(0.0, device=device)
+                distill_parts: dict[str, float] = {}
+                if distill_targets is not None:
+                    distill_loss_val, distill_parts = distiller.loss(
+                        distill_targets, emb_1bp, cls_out["logits"]
+                    )
+                    total_loss = total_loss + distill_loss_val
+                    del distill_targets
             # A non-finite batch is dropped (no backward), but the loop still falls
             # through to the accumulation-boundary check below: a bare `continue`
             # here used to skip the optimizer step whenever the dropped batch was
@@ -387,6 +431,7 @@ def train_epoch_splice(
                         f"  WARNING: non-finite loss at epoch {epoch} batch {batch_idx+1} "
                         f"(organism {int(org_idx[0].item())}): cls={cls_loss_val.item():.4g} "
                         f"usage={float(usage_loss_val):.4g} junction={float(junction_loss_val):.4g} "
+                        f"distill={distill_loss_val.item():.4g} "
                         f"— batch dropped ({n_nonfinite} this epoch; further ones are only counted)"
                     )
                 if max_consecutive_nonfinite > 0 and consecutive_nonfinite >= max_consecutive_nonfinite:
@@ -464,6 +509,10 @@ def train_epoch_splice(
                 metrics.cls_loss += cls_loss_val.item()
                 metrics.usage_loss += usage_loss_val.item()
                 metrics.junction_loss += junction_loss_val.item()
+                metrics.distill_loss += distill_loss_val.item()
+                metrics.distill_cls_loss += distill_parts.get("distill_cls_loss", 0.0)
+                metrics.distill_usage_loss += distill_parts.get("distill_usage_loss", 0.0)
+                metrics.distill_junction_loss += distill_parts.get("distill_junction_loss", 0.0)
                 # No correlation tracking
                 metrics.n_usage_valid_pairs += usage_corr.get("n_valid", 0)
                 metrics.n_usage_marker_sites += usage_corr.get("n_marker_sites", 0)
@@ -476,6 +525,15 @@ def train_epoch_splice(
                 avg_usg = metrics.usage_loss / _nb
                 avg_jx = metrics.junction_loss / _nb
                 junction_str = f"  junction={avg_jx:.4f}" if junction_weight > 0 else ""
+                if distiller is not None:
+                    junction_str += (
+                        f"  distill={metrics.distill_loss / _nb:.4f}"
+                        f" (cls={metrics.distill_cls_loss / _nb:.4f}"
+                        f" usage={metrics.distill_usage_loss / _nb:.4f}"
+                        + (f" junction={metrics.distill_junction_loss / _nb:.4f}"
+                           if distiller.junction_weight > 0 else "")
+                        + ")"
+                    )
                 # Compute rolling average of recent batch times (in seconds)
                 avg_batch_time = sum(recent_batch_times) / len(recent_batch_times) if recent_batch_times else 0.0
                 elapsed = time.perf_counter() - step_start
@@ -519,6 +577,11 @@ def train_epoch_splice(
                 }
                 if junction_weight > 0:
                     log_metrics["train_junction_loss"] = avg_jx
+                if distiller is not None:
+                    log_metrics["train_distill_loss"] = metrics.distill_loss / _nb
+                    log_metrics["train_distill_cls_loss"] = metrics.distill_cls_loss / _nb
+                    log_metrics["train_distill_usage_loss"] = metrics.distill_usage_loss / _nb
+                    log_metrics["train_distill_junction_loss"] = metrics.distill_junction_loss / _nb
                 if usage_bce is not None:
                     log_metrics["train_usage_bce_loss"] = usage_bce
                 if usage_delta is not None:
@@ -536,6 +599,9 @@ def train_epoch_splice(
                 if logger is not None:
                     logger.log_step(log_metrics)
                 step_start = time.perf_counter()
+
+            if on_optimizer_step is not None:
+                on_optimizer_step(step, batch_idx + 1)
         # Track recent batch times for rolling average (logging only)
         batch_end = time.perf_counter()
         batch_time = batch_end - batch_start
@@ -559,6 +625,10 @@ def train_epoch_splice(
         metrics.cls_loss /= metrics.n_batches
         metrics.usage_loss /= metrics.n_batches
         metrics.junction_loss /= metrics.n_batches
+        metrics.distill_loss /= metrics.n_batches
+        metrics.distill_cls_loss /= metrics.n_batches
+        metrics.distill_usage_loss /= metrics.n_batches
+        metrics.distill_junction_loss /= metrics.n_batches
     metrics.elapsed_s = time.perf_counter() - epoch_start
 
     if n_usage_bce_batches > 0:
@@ -616,8 +686,13 @@ def validate_splice(
     junction_head: "nn.Module | dict[int, nn.Module] | None" = None,
     junction_weight: float = 0.0,
     tissue_contrast_min_conditions: int = 2,
+    distiller: Any = None,
 ) -> SpliceTrainMetrics:
     """Evaluate the splice heads on the validation set.
+
+    With ``distiller`` the distillation loss is part of ``loss`` (the training
+    objective) and is also reported separately (``distill_*``), so the
+    forgetting of the pretrained predictions on held-out windows can be followed.
 
     Args:
         model: AlphaGenome model (same as :func:`train_epoch_splice`).
@@ -641,6 +716,8 @@ def validate_splice(
     import gc
     
     model.eval()
+    if distiller is not None:
+        distiller.eval()
     if isinstance(usage_head, dict):
         for h in usage_head.values():
             h.eval()
@@ -681,6 +758,9 @@ def validate_splice(
             active_usage_head = usage_head
 
         with autocast(amp_device, dtype=amp_dtype, enabled=amp_enabled):
+            distill_targets = (
+                distiller.teacher_targets(seq, org_idx, batch) if distiller is not None else None
+            )
             outputs = model.forward(
                 seq, org_idx,
                 resolutions=(1,),
@@ -755,6 +835,15 @@ def validate_splice(
                 junction_loss_val = _junction_loss(junction_head, emb_1bp, org_idx, batch, device)
                 total_loss = total_loss + junction_weight * junction_loss_val
 
+            distill_loss_val = torch.tensor(0.0, device=device)
+            distill_parts: dict[str, float] = {}
+            if distill_targets is not None:
+                distill_loss_val, distill_parts = distiller.loss(
+                    distill_targets, emb_1bp, cls_out["logits"]
+                )
+                total_loss = total_loss + distill_loss_val
+                del distill_targets
+
         if not torch.isfinite(total_loss):
             print(
                 f"  WARNING: Non-finite validation loss at batch {batch_idx+1} "
@@ -767,6 +856,10 @@ def validate_splice(
         metrics.cls_loss += cls_loss_val.item()
         metrics.usage_loss += usage_loss_val.item()
         metrics.junction_loss += junction_loss_val.item()
+        metrics.distill_loss += distill_loss_val.item()
+        metrics.distill_cls_loss += distill_parts.get("distill_cls_loss", 0.0)
+        metrics.distill_usage_loss += distill_parts.get("distill_usage_loss", 0.0)
+        metrics.distill_junction_loss += distill_parts.get("distill_junction_loss", 0.0)
         # No correlation tracking
         metrics.n_usage_valid_pairs += usage_corr.get("n_valid", 0)
         metrics.n_usage_marker_sites += usage_corr.get("n_marker_sites", 0)
@@ -778,6 +871,9 @@ def validate_splice(
                 "cls_loss": 0.0,
                 "usage_loss": 0.0,
                 "junction_loss": 0.0,
+                "distill_cls_loss": 0.0,
+                "distill_usage_loss": 0.0,
+                "distill_junction_loss": 0.0,
                 "traj_corr": 0.0,
                 "n_traj_corr": 0.0,
                 "traj_rmse": 0.0,
@@ -790,6 +886,9 @@ def validate_splice(
         species_sums[batch_org]["cls_loss"] += cls_loss_val.item()
         species_sums[batch_org]["usage_loss"] += usage_loss_val.item()
         species_sums[batch_org]["junction_loss"] += junction_loss_val.item()
+        species_sums[batch_org]["distill_cls_loss"] += distill_parts.get("distill_cls_loss", 0.0)
+        species_sums[batch_org]["distill_usage_loss"] += distill_parts.get("distill_usage_loss", 0.0)
+        species_sums[batch_org]["distill_junction_loss"] += distill_parts.get("distill_junction_loss", 0.0)
         _tc = usage_corr.get("trajectory_corr")
         if _tc is not None and math.isfinite(_tc):
             species_sums[batch_org]["traj_corr"] += _tc
@@ -818,6 +917,10 @@ def validate_splice(
         metrics.cls_loss /= metrics.n_batches
         metrics.usage_loss /= metrics.n_batches
         metrics.junction_loss /= metrics.n_batches
+        metrics.distill_loss /= metrics.n_batches
+        metrics.distill_cls_loss /= metrics.n_batches
+        metrics.distill_usage_loss /= metrics.n_batches
+        metrics.distill_junction_loss /= metrics.n_batches
     metrics.elapsed_s = time.perf_counter() - val_start
 
     if n_usage_bce_batches > 0:
@@ -843,6 +946,11 @@ def validate_splice(
             }
             if junction_weight > 0:
                 sm["val_junction_loss"] = sums["junction_loss"] / n_batches
+            if distiller is not None:
+                sm["val_distill_cls_loss"] = sums["distill_cls_loss"] / n_batches
+                sm["val_distill_usage_loss"] = sums["distill_usage_loss"] / n_batches
+                if distiller.junction_weight > 0:
+                    sm["val_distill_junction_loss"] = sums["distill_junction_loss"] / n_batches
             if sums["n_traj_corr"] > 0:
                 sm["val_usage_trajectory_corr"] = sums["traj_corr"] / sums["n_traj_corr"]
             if sums["n_traj_rmse"] > 0:

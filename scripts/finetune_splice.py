@@ -193,6 +193,26 @@ DEFAULTS = {
     "junction_weight": 0.0,
     "max_grad_norm": 1.0,
     "num_workers": 4,
+    # LR multiplier for the newly initialised usage/junction heads (1 = same lr as
+    # the rest; useful in mode=full, where lr is small for the pretrained trunk)
+    "head_lr_mult": 1.0,
+    # Truncate every epoch to N optimizer steps (0 = full epochs). For short pilot
+    # runs: the sampler reshuffles per epoch, so each truncated epoch sees fresh windows.
+    "max_steps_per_epoch": 0,
+    # Write checkpoint_step.pth every N optimizer steps (0 = off); auto-resume
+    # continues mid-epoch from it.
+    "checkpoint_every_steps": 0,
+    # Stop after N consecutive epochs without a new best val_loss (0 = off). The
+    # counter is stored in the checkpoints, so it carries over across resumed jobs.
+    "early_stopping_patience": 0,
+    # Distillation from the frozen pretrained model (0 = off)
+    "distill_cls_weight": 0.0,
+    "distill_usage_weight": 0.0,
+    "distill_junction_weight": 0.0,
+    "distill_junction_sites": 256,
+    "distill_junction_tissues": 32,
+    "distill_max_sites": 512,
+    "distill_site_threshold": 0.1,
     # Logging
     "wandb_project": "alphagenome-splice",
     "log_every": 500,
@@ -388,8 +408,10 @@ def parse_args() -> argparse.Namespace:
     )
     model_grp.add_argument(
         "--gradient-checkpointing",
-        action="store_true",
-        help="Enable gradient checkpointing to trade compute for memory",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gradient checkpointing: trade compute for memory (--no-gradient-checkpointing overrides a config "
+             "that turns it on; it is a runtime switch, so a run can resume with it changed)",
     )
     model_grp.add_argument(
         "--train-species-embeddings",
@@ -455,6 +477,30 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULTS["max_grad_norm"],
         help="Max gradient norm for clipping (0 to disable)",
     )
+    train_grp.add_argument(
+        "--head-lr-mult",
+        type=float,
+        default=DEFAULTS["head_lr_mult"],
+        help="LR multiplier for the newly initialised splice usage/junction heads",
+    )
+    train_grp.add_argument(
+        "--max-steps-per-epoch",
+        type=int,
+        default=DEFAULTS["max_steps_per_epoch"],
+        help="Truncate each epoch to N optimizer steps (0 = full epochs; for pilot runs)",
+    )
+    train_grp.add_argument(
+        "--checkpoint-every-steps",
+        type=int,
+        default=DEFAULTS["checkpoint_every_steps"],
+        help="Save checkpoint_step.pth every N optimizer steps for mid-epoch resume (0 = off)",
+    )
+    train_grp.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        default=DEFAULTS["early_stopping_patience"],
+        help="Stop after N consecutive epochs without a new best val_loss (0 = off)",
+    )
     train_grp.add_argument("--no-amp", action="store_true", help="Disable automatic mixed precision")
     train_grp.add_argument("--compile", action="store_true", help="Use torch.compile on the model")
     train_grp.add_argument(
@@ -463,6 +509,49 @@ def parse_args() -> argparse.Namespace:
              "turn it off since omitting it just falls through to the config value)",
     )
     train_grp.add_argument("--seed", type=int, default=None, help="Random seed")
+
+    # Distillation from the frozen pretrained model (against forgetting)
+    distill_grp = parser.add_argument_group(
+        "Distillation",
+        "Keep the fine-tuned model close to the frozen pretrained model's predictions on the "
+        "training windows (see extensions/finetuning/splice_distill.py). Off unless a weight > 0.",
+    )
+    distill_grp.add_argument(
+        "--distill-cls-weight", type=float, default=DEFAULTS["distill_cls_weight"],
+        help="Weight of KL(teacher || student) on the 5-class splice-site softmax",
+    )
+    distill_grp.add_argument(
+        "--distill-usage-weight", type=float, default=DEFAULTS["distill_usage_weight"],
+        help="Weight of the Bernoulli KL on the pretrained 734-track usage head (kept frozen) "
+             "at teacher-predicted and annotated sites",
+    )
+    distill_grp.add_argument(
+        "--distill-junction-weight", type=float, default=DEFAULTS["distill_junction_weight"],
+        help="Weight of the junction distillation loss on the pretrained junction head (kept "
+             "frozen) at teacher-predicted sites, on a random subset of its tissues per batch",
+    )
+    distill_grp.add_argument(
+        "--distill-junction-sites", type=int, default=DEFAULTS["distill_junction_sites"],
+        help="Teacher-predicted sites per list (donor+/acceptor+/donor-/acceptor-) for "
+             "junction distillation (the pretrained model uses 512)",
+    )
+    distill_grp.add_argument(
+        "--distill-junction-tissues", type=int, default=DEFAULTS["distill_junction_tissues"],
+        help="Pretrained junction tissues (of 367 for human) scored per batch; memory grows "
+             "linearly with it",
+    )
+    distill_grp.add_argument(
+        "--distill-teacher-weights", type=str, default=None,
+        help="Teacher weights (default: --pretrained-weights)",
+    )
+    distill_grp.add_argument(
+        "--distill-max-sites", type=int, default=DEFAULTS["distill_max_sites"],
+        help="Teacher-predicted sites per window used for usage distillation",
+    )
+    distill_grp.add_argument(
+        "--distill-site-threshold", type=float, default=DEFAULTS["distill_site_threshold"],
+        help="P(not background) above which a teacher position counts as a splice site",
+    )
 
     # Logging arguments
     log_grp = parser.add_argument_group("Logging")
@@ -518,7 +607,7 @@ def parse_args() -> argparse.Namespace:
         path_keys = {
             "genome", "annotation_parquet", "usage_parquet", "junction_parquet",
             "train_bed", "val_bed", "test_bed", "pretrained_weights",
-            "output_dir", "log_file"
+            "output_dir", "log_file", "distill_teacher_weights",
         }
         data = expand_paths_in_dict(data, path_keys)
         
@@ -526,7 +615,8 @@ def parse_args() -> argparse.Namespace:
 
     def _apply_config_scalar(attr: str, config: dict[str, Any], key: str | None = None) -> None:
         flag = f"--{attr.replace('_', '-')}"
-        if flag in cli_flags:
+        # --no-<flag> (BooleanOptionalAction) is also an explicit CLI choice that beats the config
+        if flag in cli_flags or f"--no-{flag[2:]}" in cli_flags:
             return
         config_key = key or attr
         if config_key in config and config[config_key] is not None:
@@ -575,6 +665,18 @@ def parse_args() -> argparse.Namespace:
         "junction_weight",
         "max_grad_norm",
         "num_workers",
+        "head_lr_mult",
+        "max_steps_per_epoch",
+        "checkpoint_every_steps",
+        "early_stopping_patience",
+        "distill_cls_weight",
+        "distill_usage_weight",
+        "distill_junction_weight",
+        "distill_junction_sites",
+        "distill_junction_tissues",
+        "distill_teacher_weights",
+        "distill_max_sites",
+        "distill_site_threshold",
         "compile",
         "seed",
         "wandb",
@@ -664,6 +766,8 @@ def parse_args() -> argparse.Namespace:
         # Also expand pretrained_weights from CLI
         if args.pretrained_weights:
             args.pretrained_weights = expand_path(args.pretrained_weights)
+    if args.distill_teacher_weights:
+        args.distill_teacher_weights = expand_path(args.distill_teacher_weights)
 
     # Parse usage_loss_weights from config if present
     usage_loss_weights = None
@@ -1355,6 +1459,12 @@ def main() -> None:
         # find_latest_checkpoint's default) — the pattern must match or "auto"
         # silently finds nothing and starts fresh.
         resume_path = find_latest_checkpoint(output_dir, pattern="epoch_*.pth")
+        # Mid-epoch checkpoint (checkpoint_every_steps) wins if it is newer.
+        step_ckpt = output_dir / "checkpoint_step.pth"
+        if step_ckpt.exists() and (
+            resume_path is None or step_ckpt.stat().st_mtime > resume_path.stat().st_mtime
+        ):
+            resume_path = step_ckpt
         if resume_path:
             print(f"Auto-resume: found {resume_path}")
         else:
@@ -1395,18 +1505,69 @@ def main() -> None:
     model_module = getattr(model, '_orig_mod', model)
     usage_modules: dict[int, nn.Module] = dict(usage_heads)
 
-    # Optimizer
+    # Frozen pretrained teacher for distillation (not trained, not checkpointed;
+    # rebuilt from the weights file on resume).
+    distiller = None
+    if args.distill_cls_weight > 0 or args.distill_usage_weight > 0 or args.distill_junction_weight > 0:
+        from alphagenome_pytorch.extensions.finetuning.splice_distill import SpliceDistiller
+        org_init = args.organism_embedding_init or {}
+        distill_org_map = {
+            int(s["organism_index"]): int(org_init.get(int(s["organism_index"]), int(s["organism_index"])))
+            for s in args.species_specs
+        }
+        teacher_weights = args.distill_teacher_weights or args.pretrained_weights
+        print(f"Loading distillation teacher from {teacher_weights}")
+        distiller = SpliceDistiller.from_pretrained(
+            teacher_weights=teacher_weights,
+            organism_map=distill_org_map,
+            device=device,
+            dtype_policy=(DtypePolicy.full_float32() if args.dtype == "float32"
+                          else DtypePolicy.mixed_precision()),
+            cls_weight=args.distill_cls_weight,
+            usage_weight=args.distill_usage_weight,
+            junction_weight=args.distill_junction_weight,
+            max_sites=args.distill_max_sites,
+            site_threshold=args.distill_site_threshold,
+            junction_sites=args.distill_junction_sites,
+            junction_tissues=args.distill_junction_tissues,
+            seed=args.seed or 0,
+        )
+        print(f"Distillation: {distiller.describe()}")
+
+    # Optimizer. With head_lr_mult != 1 the newly initialised usage/junction heads
+    # get their own param group at lr * head_lr_mult (group 0 stays the trunk, so
+    # the logged lr is the trunk's).
+    param_groups: Any = trainable_params
+    if args.head_lr_mult != 1.0:
+        head_ids: set[int] = set()
+        for mod_name in ("splice_sites_usage_head", "splice_sites_junction_head"):
+            mod = getattr(model_module, mod_name, None)
+            if mod is not None:
+                head_ids |= {id(p) for p in mod.parameters()}
+        head_group = [p for p in trainable_params if id(p) in head_ids]
+        rest_group = [p for p in trainable_params if id(p) not in head_ids]
+        param_groups = [
+            {"params": rest_group, "lr": args.lr},
+            {"params": head_group, "lr": args.lr * args.head_lr_mult},
+        ]
+        print(f"Head LR: {args.lr * args.head_lr_mult:.2e} (x{args.head_lr_mult:g}) for "
+              f"{sum(p.numel() for p in head_group):,} usage/junction head params; "
+              f"trunk LR: {args.lr:.2e}")
     optimizer = torch.optim.AdamW(
-        trainable_params,
+        param_groups,
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
 
     # Scheduler
+    steps_per_epoch = len(train_loader) // args.gradient_accumulation_steps
     total_steps = (args.epochs * len(train_loader)) // args.gradient_accumulation_steps
+    if args.max_steps_per_epoch > 0 and args.max_steps_per_epoch < steps_per_epoch:
+        steps_per_epoch = args.max_steps_per_epoch
+        total_steps = args.epochs * steps_per_epoch
+        print(f"Epochs truncated to {steps_per_epoch} optimizer steps (max_steps_per_epoch)")
     scheduler = create_lr_scheduler(optimizer, args.warmup_steps, total_steps, schedule=args.lr_schedule)
     effective_batch_size = args.batch_size * args.gradient_accumulation_steps
-    steps_per_epoch = len(train_loader) // args.gradient_accumulation_steps
     print(f"Batch size: {args.batch_size}")
     print(f"Gradient accumulation: {args.gradient_accumulation_steps}")
     print(f"Effective batch size: {effective_batch_size}")
@@ -1416,6 +1577,8 @@ def main() -> None:
 
     # Resume from checkpoint
     start_epoch = 1
+    resume_batches = 0   # batches of start_epoch already trained (mid-epoch checkpoint)
+    epochs_since_best = 0  # early stopping counter (saved in checkpoints)
     best_val_loss = float("inf")
     wandb_run_id = None
 
@@ -1429,7 +1592,21 @@ def main() -> None:
             device="cpu",
         )
         start_epoch = ckpt["epoch"] + 1
+        mid = ckpt.get("mid_epoch")
+        if mid:
+            saved = (mid.get("batch_size"), mid.get("gradient_accumulation_steps"))
+            if saved != (args.batch_size, args.gradient_accumulation_steps):
+                raise ValueError(
+                    f"{resume_path} was written with batch_size/accumulation {saved}, but this "
+                    f"run uses {(args.batch_size, args.gradient_accumulation_steps)}: the mid-epoch "
+                    f"position would not match. Keep them, or resume from an epoch_NN.pth."
+                )
+            start_epoch = int(mid["epoch"])
+            resume_batches = int(mid["batches_done"])
+            print_rank0(f"  Mid-epoch checkpoint: epoch {start_epoch}, "
+                        f"{resume_batches:,} batches ({mid.get('step')} optimizer steps) done", rank)
         best_val_loss = ckpt.get("best_val_loss", ckpt.get("val_loss", float("inf")))
+        epochs_since_best = int(ckpt.get("epochs_since_best", 0))
         wandb_run_id = ckpt.get("wandb_run_id")
         # Restore per-species usage head weights if present
         if usage_modules and "usage_heads_state_dicts" in ckpt:
@@ -1470,6 +1647,15 @@ def main() -> None:
         "cls_weight": args.cls_weight,
         "usage_weight": args.usage_weight,
         "junction_weight": args.junction_weight,
+        "distill_cls_weight": args.distill_cls_weight,
+        "distill_usage_weight": args.distill_usage_weight,
+        "distill_junction_weight": args.distill_junction_weight,
+        "distill_junction_sites": args.distill_junction_sites,
+        "distill_junction_tissues": args.distill_junction_tissues,
+        "distill_teacher_weights": (args.distill_teacher_weights or args.pretrained_weights)
+                                   if distiller is not None else None,
+        "distill_max_sites": args.distill_max_sites,
+        "distill_site_threshold": args.distill_site_threshold,
         "pretrained_weights": args.pretrained_weights,
         "lora_rank": args.lora_rank if args.mode == "lora" else None,
         "lora_alpha": args.lora_alpha if args.mode == "lora" else None,
@@ -1484,6 +1670,10 @@ def main() -> None:
         "weight_decay": args.weight_decay,
         "warmup_steps": args.warmup_steps,
         "lr_schedule": args.lr_schedule,
+        "head_lr_mult": args.head_lr_mult,
+        "max_steps_per_epoch": args.max_steps_per_epoch,
+        "checkpoint_every_steps": args.checkpoint_every_steps,
+        "early_stopping_patience": args.early_stopping_patience,
         "total_steps": total_steps,
         "n_trainable_params": sum(p.numel() for p in trainable_params),
         "use_amp": not args.no_amp,
@@ -1538,6 +1728,44 @@ def main() -> None:
 
     handler = setup_preemption_handler(_save_preempt, 0, 1)
 
+    step_ckpt_path = output_dir / "checkpoint_step.pth"
+
+    def _on_optimizer_step(step: int, batches_done: int) -> None:
+        """Every checkpoint_every_steps optimizer steps, overwrite checkpoint_step.pth
+        (atomic write) so a killed run loses at most that many steps."""
+        n = args.checkpoint_every_steps
+        if n <= 0 or step % n != 0 or not is_main_process(rank):
+            return
+        extra: dict[str, Any] = {"epochs_since_best": epochs_since_best}
+        if usage_modules:
+            extra["usage_heads_state_dicts"] = {
+                str(k): v.state_dict() for k, v in usage_modules.items()
+            }
+        t0 = time.monotonic()
+        save_checkpoint(
+            path=step_ckpt_path,
+            epoch=current_epoch - 1,          # completed epochs
+            model=model_module,
+            optimizer=optimizer,
+            val_loss=best_val_loss,
+            track_names=[],
+            modality="splice",
+            resolutions=(1,),
+            scheduler=scheduler,
+            best_val_loss=best_val_loss,
+            wandb_run_id=logger.wandb_run_id,
+            mid_epoch={
+                "epoch": current_epoch,
+                "batches_done": batches_done,
+                "step": step,
+                "batch_size": args.batch_size,
+                "gradient_accumulation_steps": args.gradient_accumulation_steps,
+            },
+            **extra,
+        )
+        print(f"  Saved checkpoint_step.pth (epoch {current_epoch}, step {step}, "
+              f"{batches_done:,} batches; {time.monotonic() - t0:.0f}s)")
+
     # Validate usage head setup before training (check for coordinate mismatch)
     if usage_modules:
         print("Validating usage head configuration...")
@@ -1575,6 +1803,16 @@ def main() -> None:
         else:
             print("Warning: No usage data found in training batches.\n")
 
+    # A resumed run whose early-stopping patience is already used up (e.g. the next
+    # chained Slurm job after an early stop) must not train another epoch.
+    if (args.early_stopping_patience > 0 and not resume_batches
+            and epochs_since_best >= args.early_stopping_patience):
+        print(f"Early stopping already reached ({epochs_since_best} epochs without val_loss "
+              f"improvement, patience {args.early_stopping_patience}); nothing to do.")
+        logger.finish()
+        handler.unregister()
+        return
+
     # Training loop
     print("\n" + "=" * 60)
     print(f"Starting training (epoch {start_epoch} to {args.epochs})")
@@ -1594,6 +1832,14 @@ def main() -> None:
 
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
+
+            # Mid-epoch resume: skip the batches already trained on in this epoch
+            # (the sampler's order depends only on seed and epoch).
+            start_batch = 0
+            if resume_batches and epoch == start_epoch:
+                start_batch, resume_batches = resume_batches, 0
+                train_sampler.skip_next_batches(start_batch)
+                print_rank0(f"  Continuing epoch {epoch} at batch {start_batch + 1:,}", rank)
 
             # Training epoch
             epoch_start_time = time.monotonic()
@@ -1620,6 +1866,10 @@ def main() -> None:
                 junction_head=junction_heads or None,
                 junction_weight=args.junction_weight,
                 tissue_contrast_min_conditions=args.tissue_contrast_min_conditions,
+                distiller=distiller,
+                start_batch=start_batch,
+                max_steps=args.max_steps_per_epoch,
+                on_optimizer_step=_on_optimizer_step,
             )
 
             if handler.preempted:
@@ -1643,6 +1893,7 @@ def main() -> None:
                 junction_head=junction_heads or None,
                 junction_weight=args.junction_weight,
                 tissue_contrast_min_conditions=args.tissue_contrast_min_conditions,
+                distiller=distiller,
             )
 
             if torch.cuda.is_available():
@@ -1652,6 +1903,7 @@ def main() -> None:
             val_loss = val_metrics.loss
             current_lr = scheduler.get_last_lr()[0]
             is_best = val_loss < best_val_loss
+            epochs_since_best = 0 if is_best else epochs_since_best + 1
 
             # Print epoch summary
             epoch_elapsed = time.monotonic() - epoch_start_time
@@ -1691,6 +1943,13 @@ def main() -> None:
                 + (f"train_junction_loss={train_metrics.junction_loss:.4f}  "
                    f"val_junction_loss={val_metrics.junction_loss:.4f}  "
                    if junction_heads else "")
+                + (f"train_distill_loss={train_metrics.distill_loss:.4f} "
+                   f"(cls={train_metrics.distill_cls_loss:.4f} usage={train_metrics.distill_usage_loss:.4f} "
+                   f"junction={train_metrics.distill_junction_loss:.4f})  "
+                   f"val_distill_loss={val_metrics.distill_loss:.4f} "
+                   f"(cls={val_metrics.distill_cls_loss:.4f} usage={val_metrics.distill_usage_loss:.4f} "
+                   f"junction={val_metrics.distill_junction_loss:.4f})  "
+                   if distiller is not None else "")
                 + f"lr={current_lr:.2e}\n"
                 f"  Timing: {format_time(epoch_elapsed)} ({format_time(train_metrics.elapsed_s)} train + {format_time(val_metrics.elapsed_s)} val)"
             )
@@ -1743,6 +2002,12 @@ def main() -> None:
             if junction_heads:
                 extra["train_junction_loss"] = train_metrics.junction_loss
                 extra["val_junction_loss"] = val_metrics.junction_loss
+            if distiller is not None:
+                for split, m in (("train", train_metrics), ("val", val_metrics)):
+                    extra[f"{split}_distill_loss"] = m.distill_loss
+                    extra[f"{split}_distill_cls_loss"] = m.distill_cls_loss
+                    extra[f"{split}_distill_usage_loss"] = m.distill_usage_loss
+                    extra[f"{split}_distill_junction_loss"] = m.distill_junction_loss
             if train_bce is not None:
                 extra["train_bce_loss"] = train_bce
             if train_delta is not None:
@@ -1777,7 +2042,7 @@ def main() -> None:
             logger.log_epoch(epoch, train_loss, val_loss, current_lr, is_best, extra)
 
             # Save checkpoints
-            usage_extra: dict[str, Any] = {}
+            usage_extra: dict[str, Any] = {"epochs_since_best": epochs_since_best}
             if usage_modules:
                 usage_extra["usage_heads_state_dicts"] = {
                     str(k): v.state_dict() for k, v in usage_modules.items()
@@ -1818,7 +2083,19 @@ def main() -> None:
                     **usage_extra,
                 )
                 print(f"  Saved epoch_{epoch:02d}.pth (val_loss={val_loss:.4f})")
-            
+
+            # The epoch is done and saved: a mid-epoch checkpoint of it is stale.
+            if epoch % args.save_every == 0 and step_ckpt_path.exists():
+                step_ckpt_path.unlink()
+
+            patience = args.early_stopping_patience
+            if patience > 0 and not is_best:
+                print(f"  No val_loss improvement for {epochs_since_best}/{patience} epoch(s) "
+                      f"(best {best_val_loss:.4f})")
+                if epochs_since_best >= patience:
+                    print(f"Early stopping after epoch {epoch}: best_model.pth is the best epoch.")
+                    break
+
             # Aggressive cleanup at the end of each epoch to prevent RAM accumulation
             import gc
             gc.collect()

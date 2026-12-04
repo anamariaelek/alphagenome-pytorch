@@ -1162,7 +1162,19 @@ class SpeciesGroupedSampler(BatchSampler):
         return batches
 
     def __iter__(self):
-        yield from self._make_batches()
+        # One-shot skip (see skip_next_batches): drop the first N batches of this
+        # epoch's deterministic order, then reset so later epochs are complete.
+        skip, self._skip = getattr(self, "_skip", 0), 0
+        yield from self._make_batches()[skip:]
+
+    def skip_next_batches(self, n: int) -> None:
+        """Skip the first *n* batches of the next iteration only.
+
+        Used to resume mid-epoch: the batch order depends only on (seed, epoch),
+        so after ``set_epoch(e)`` and skipping the batches already trained on, the
+        epoch continues exactly where the interrupted run stopped.
+        """
+        self._skip = max(0, int(n))
 
     def __len__(self) -> int:
         total = 0

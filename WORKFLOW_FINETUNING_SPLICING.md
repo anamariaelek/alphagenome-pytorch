@@ -396,6 +396,31 @@ junction_init_metadata:        # pretrained organism -> track metadata, for tiss
 - **Cross-entropy on zero-read sites.** A donor or acceptor with no reads in a condition gets a uniform target distribution (`eps` is added to the counts, as in the JAX loss), so the ratio terms are never negative. An earlier port turned such sites into `log(sum of predictions)`, which drove the junction loss below zero.
 - **Logging and checkpoints.** The loss is logged as `junction` per step, `train_junction_loss`/`val_junction_loss` per epoch and `val_junction_loss_<species>` in validation. The heads are stored in the checkpoint's `model_state_dict` under `splice_sites_junction_head.<organism_index>.*`, and `load_model_for_inference` rebuilds them from `species_n_junction_conditions` in the config.
 
+### Distillation from the pretrained model (against forgetting)
+
+Full description (losses, teacher, cost, experiment): [DISTILLATION_FINETUNING.md](DISTILLATION_FINETUNING.md).
+
+Fine-tuning on a new dataset can make the model lose what the pretrained AlphaGenome predicted. With `distill_cls_weight` and/or `distill_usage_weight` > 0, a frozen copy of the pretrained model (the *teacher*, `distill_teacher_weights`, default `pretrained_weights`) runs on every training and validation window. Its predictions become extra soft targets (`src/alphagenome_pytorch/extensions/finetuning/splice_distill.py`):
+
+- **Classification** (`distill_cls_weight`): KL(teacher ‖ student) of the 5-class splice-site softmax over the loss mask. It is summed over positions and divided by the number of teacher sites (P(not background) > `distill_site_threshold`), so it is on a per-site scale. A mean over all positions would be ~0, because confident background dominates.
+- **Pretrained usage tracks** (`distill_usage_weight`): the pretrained 734-track usage head is applied, *frozen*, to the student's 1 bp embeddings and compared with the teacher's (Bernoulli KL, mean over sites × tracks). It is evaluated at the teacher's top `distill_max_sites` predicted sites plus the dataset's annotated usage sites, without duplicates. The student's trunk therefore has to keep supporting the pretrained usage predictions while the new per-species usage heads learn the new data. This head is not trained and not saved in checkpoints.
+- **Pretrained junction tracks** (`distill_junction_weight`): the pretrained junction head (367 human tissues × 2 strands) is likewise applied, frozen, to both embeddings. It is evaluated at the teacher's top `distill_junction_sites` sites per list (donor+/acceptor+/donor−/acceptor−, chosen as the pretrained model chooses them, which uses 512), on `distill_junction_tissues` random tissues per batch. All 367 tissues would need tens of GB, because the head builds a (batch × sites × tissues × 768) tensor per list. Validation always scores the same sequence of tissue subsets, so its numbers are comparable across epochs. The loss is the pretrained junction loss rewritten to be 0 at a perfect match: a KL on how each site's reads split over its partner sites, plus 0.2 × a Poisson deviance on the total reads per site. Unlike the pretrained loss, the totals are not soft-clipped above 10 reads, because that would push the student below the teacher's predictions. The new per-species junction heads are still trained only on the dataset's junction counts.
+
+Each species uses the pretrained organism given by `organism_embedding_init` (e.g. all Brawand primates → 0, human), both in the teacher and in the frozen pretrained heads. The teacher only runs a no-grad forward pass, so epochs take about 25–35% longer. The extra memory is small, because only site-level teacher outputs are kept. The terms are logged as `distill=… (cls=… usage=… junction=…)` per step and as `train_/val_distill_loss`, `train_/val_distill_cls_loss`, `train_/val_distill_usage_loss`, `train_/val_distill_junction_loss` per epoch (`val_distill_*_loss_<species>` per species). `val_loss`, and so the choice of `best_model.pth`, includes the weighted distillation loss.
+
+```bash
+# Brawand primates, same settings as configs/brawand_132kb.yaml plus distillation
+slurm/submit.sh --gpu-mem 80 --mem 32G --cpus 2 --time 48:00:00 \
+    finetune_splice configs/brawand_132kb_distill.yaml
+
+# Same with junction loss: configs/brawand_132kb_junctions.yaml plus distillation,
+# including the pretrained junction head (compare with lora_64_emb_tiss_obs_jx_brawand_132kb)
+slurm/submit.sh --gpu-mem 80 --mem 32G --cpus 2 --time 48:00:00 \
+    finetune_splice configs/brawand_132kb_junctions_distill.yaml
+```
+
+The weights in that config (1.0 / 1.0) are a starting point. Compare the term magnitudes in the first epoch's log, and sweep the weights against the run without distillation (`lora_64_emb_tiss_obs_brawand_132kb`).
+
 ## Evaluate
 
 `evaluate_splice.py` generates classification (AUPRC, binary + per-class) and usage (Pearson r) predictions for one or more species from a checkpoint, writing `predictions_<species>.npz` / `usage_<species>.npz` per species.
