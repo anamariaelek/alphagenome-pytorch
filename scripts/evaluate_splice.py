@@ -155,10 +155,24 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--checkpoint",
-        required=True,
+        default=None,
         help="Path to checkpoint directory (contains best_model.pth + config.json) "
              "or directly to the .pth file. The companion config.json should be in the "
-             "same directory.",
+             "same directory. Required unless --pretrained-ag1 is given.",
+    )
+    parser.add_argument(
+        "--pretrained-ag1", default=None, metavar="WEIGHTS",
+        help="Evaluate the pre-trained AlphaGenome instead of a fine-tuned checkpoint: "
+             "its weights (.safetensors/.pth, with heads). Every species runs as human "
+             "(organism_index 0); classification = AlphaGenome's SPLICE_SITES head; usage = "
+             "the SPLICE_SITE_USAGE tracks of --ag1-usage-tracks, one per tissue, on the "
+             "strand AlphaGenome itself calls a site on (higher splice-site probability).",
+    )
+    parser.add_argument(
+        "--ag1-usage-tracks", default=None, metavar="TSV",
+        help="With --pretrained-ag1: tab-separated tissue, plus_index, minus_index (output "
+             "indices of AlphaGenome's human SPLICE_SITE_USAGE head). Each tissue becomes "
+             "a usage condition <tissue>_0; use --condition-match tissue-latest.",
     )
     parser.add_argument(
         "--model-config",
@@ -183,6 +197,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--min-coverage", type=int, default=10,
                         help="Min (Alpha+Beta) coverage for usage targets (default: 10)")
+    parser.add_argument(
+        "--condition-match", choices=["exact", "tissue-latest"], default="exact",
+        help="How data usage conditions are paired with a usage head's conditions. "
+             "exact (default): identical names. tissue-latest: per tissue, the data's "
+             "latest timepoint against the head's latest timepoint of that tissue -- for "
+             "adult-only data (Brawand) scored with a developmental (Cardoso-Moreira) head.",
+    )
+    parser.add_argument(
+        "--model-usage-dir", default=None,
+        help="Fallback directory for the model's usage condition metadata when the "
+             "path in config.json is gone (e.g. a Slurm scratch copy): "
+             "<dir>/<Species>/usage.json.",
+    )
     parser.add_argument(
         "--impute-unobserved-tissues", dest="impute_unobserved_tissues",
         action=argparse.BooleanOptionalAction, default=None,
@@ -489,6 +516,54 @@ def match_species_to_model(
     return None
 
 
+def _model_usage_meta_path(model_cfg: dict, model_spec: dict) -> Path:
+    """The model species' usage metadata JSON (its condition labels, i.e. the usage
+    head's output order). If the path baked into config.json is gone (e.g. a Slurm
+    scratch copy), fall back to <--model-usage-dir>/<species dir>/<file name>."""
+    p = Path(model_spec["usage_parquet"]).with_suffix(".json")
+    fallback_dir = model_cfg.get("_eval_model_usage_dir")
+    if not p.exists() and fallback_dir:
+        alt = Path(fallback_dir) / p.parent.name / p.name
+        if alt.exists():
+            return alt
+    return p
+
+
+def _split_condition(name: str) -> tuple[str, int | None]:
+    tissue, _, stage = name.rpartition("_")
+    try:
+        return tissue, int(stage)
+    except ValueError:
+        return name, None
+
+
+def _pair_condition_names(
+    model_labels: dict[str, int], data_labels: dict[str, int], mode: str
+) -> list[tuple[str, str]]:
+    """(data condition name, model condition name) pairs.
+
+    exact:         identical names (default).
+    tissue-latest: per tissue, the data's latest timepoint against the model's
+                   latest timepoint of the same tissue -- for adult-only data (e.g.
+                   Brawand, all labelled <Tissue>_14) scored with a developmental
+                   (Cardoso-Moreira) head, whose stages differ by tissue and species.
+    """
+    if mode == "exact":
+        return [(n, n) for n in sorted(set(model_labels) & set(data_labels))]
+
+    def latest(labels: dict[str, int]) -> dict[str, str]:
+        best: dict[str, tuple[int, str]] = {}
+        for n in labels:
+            tissue, stage = _split_condition(n)
+            s = -1 if stage is None else stage
+            if tissue not in best or s > best[tissue][0]:
+                best[tissue] = (s, n)
+        return {t: n for t, (_, n) in best.items()}
+
+    m, d = latest(model_labels), latest(data_labels)
+    return [(d[t], m[t]) for t in sorted(set(m) & set(d))]
+
+
 def match_usage_conditions(
     model_cfg: dict,
     data_spec: dict,
@@ -537,7 +612,7 @@ def match_usage_conditions(
         # Model wasn't trained with usage for this organism
         return None, None
     
-    model_usage_meta_path = Path(model_species["usage_parquet"]).with_suffix(".json")
+    model_usage_meta_path = _model_usage_meta_path(model_cfg, model_species)
     if not model_usage_meta_path.exists():
         if logger:
             logger.warning(
@@ -545,39 +620,41 @@ def match_usage_conditions(
                 f"cannot match conditions"
             )
         return None, None
-    
+
     with open(model_usage_meta_path) as f:
         model_usage_meta = json.load(f)
     model_condition_labels = model_usage_meta.get("condition_labels", {})
-    
-    # Find intersection: conditions present in both model and data
-    model_cond_names = set(model_condition_labels.keys())
-    data_cond_names = set(data_condition_labels.keys())
-    common_cond_names = model_cond_names & data_cond_names
-    
-    if not common_cond_names:
+
+    # Pair data conditions with model conditions (--condition-match)
+    mode = model_cfg.get("_eval_condition_match", "exact")
+    pairs = _pair_condition_names(model_condition_labels, data_condition_labels, mode)
+
+    if not pairs:
         if logger:
             logger.warning(
                 f"No overlapping condition names between model and data; "
                 f"skipping usage evaluation"
             )
         return None, None
-    
+
     # Build mapping: model condition index -> data condition index
     model_to_data = {}
     data_condition_indices = []
-    
-    for cond_name in sorted(common_cond_names):
-        model_idx = model_condition_labels[cond_name]
-        data_idx = data_condition_labels[cond_name]
+
+    for data_name, model_name in pairs:
+        model_idx = model_condition_labels[model_name]
+        data_idx = data_condition_labels[data_name]
         model_to_data[model_idx] = data_idx
         data_condition_indices.append(data_idx)
-    
+
     if logger:
         logger.info(
-            f"Matched {len(common_cond_names)} conditions between model and data "
-            f"(model has {len(model_cond_names)}, data has {len(data_cond_names)})"
+            f"Matched {len(pairs)} conditions between model and data "
+            f"(model has {len(model_condition_labels)}, data has {len(data_condition_labels)}; "
+            f"mode {mode}, metadata {model_usage_meta_path})"
         )
+        if mode != "exact":
+            logger.info("  " + ", ".join(f"{d} <- {m}" for d, m in pairs))
     
     return data_condition_indices, model_to_data
 
@@ -630,30 +707,35 @@ def match_cross_species_usage_conditions(
             continue
             
         org_idx = model_spec["organism_index"]
-        model_usage_meta_path = Path(model_spec["usage_parquet"]).with_suffix(".json")
-        
+        model_usage_meta_path = _model_usage_meta_path(model_cfg, model_spec)
+
         if not model_usage_meta_path.exists():
+            if logger:
+                logger.warning(f"    No model usage metadata at {model_usage_meta_path}")
             continue
-        
+
         with open(model_usage_meta_path) as f:
             model_usage_meta = json.load(f)
         model_condition_labels = model_usage_meta.get("condition_labels", {})
-        
+
         if not model_condition_labels:
             continue
-        
-        # Find overlapping conditions
-        model_cond_names = set(model_condition_labels.keys())
-        common_cond_names = model_cond_names & data_cond_names
-        
-        if not common_cond_names:
+
+        # Pair data conditions with model conditions (--condition-match)
+        pairs = _pair_condition_names(
+            model_condition_labels, data_condition_labels,
+            model_cfg.get("_eval_condition_match", "exact"),
+        )
+        common_cond_names = [d for d, _ in pairs]
+
+        if not pairs:
             continue
-        
+
         # Build mapping: data_idx -> model_idx
         condition_mapping = {}
-        for cond_name in common_cond_names:
-            data_idx = data_condition_labels[cond_name]
-            model_idx = model_condition_labels[cond_name]
+        for data_name, model_name in pairs:
+            data_idx = data_condition_labels[data_name]
+            model_idx = model_condition_labels[model_name]
             condition_mapping[data_idx] = model_idx
         
         cross_species_mappings[org_idx] = condition_mapping
@@ -831,6 +913,75 @@ def build_usage_heads(
 # ---------------------------------------------------------------------------
 # Inference
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Pre-trained AlphaGenome (--pretrained-ag1)
+# ---------------------------------------------------------------------------
+
+def ag1_model_config(data_cfg_path: Path, tracks_tsv: Path, out_dir: Path) -> dict:
+    """A model config for the pre-trained AlphaGenome, shaped like a fine-tuned one so
+    the rest of main() runs unchanged: every data species is "trained" with
+    organism_index 0 (human), and one usage head (index 0) whose conditions are the
+    tissues of tracks_tsv (labels <tissue>_0, in an ag1_usage_conditions.json written
+    to out_dir)."""
+    import pandas as pd
+
+    tracks = pd.read_csv(tracks_tsv, sep="\t")
+    missing = {"tissue", "plus_index", "minus_index"} - set(tracks.columns)
+    if missing:
+        sys.exit(f"{tracks_tsv}: missing columns {sorted(missing)}")
+    ag1_tracks = [(str(r.tissue), int(r.plus_index), int(r.minus_index)) for r in tracks.itertuples()]
+    meta = out_dir / "ag1_usage_conditions.json"
+    with open(meta, "w") as f:
+        json.dump({"condition_labels": {f"{t}_0": i for i, (t, _, _) in enumerate(ag1_tracks)},
+                   "ag1_tracks": [{"tissue": t, "plus_index": p, "minus_index": m}
+                                  for t, p, m in ag1_tracks]}, f, indent=2)
+    with open(data_cfg_path) as f:
+        raw = json.load(f)
+    names = list(raw.get("species", raw).keys())
+    specs = [{"name": s["name"], "organism_index": 0,
+              "annotation_parquet": s["annotation_parquet"],
+              "usage_parquet": str(meta.with_suffix(".parquet"))}  # only its .json is read
+             for s in load_data_config(data_cfg_path, names)]
+    return {"mode": "pretrained", "sequence_length": 131_072, "species_specs": specs,
+            "species_n_conditions": {"0": len(ag1_tracks)}, "_ag1_tracks": ag1_tracks}
+
+
+class AG1TissueUsageHead(nn.Module):
+    """Pre-trained AlphaGenome's SPLICE_SITE_USAGE head reduced to one output per
+    tissue: at each position, the tissue's + or - strand track, whichever strand
+    AlphaGenome's SPLICE_SITES head gives the higher donor/acceptor probability
+    (as 04.4_predict_sites_alphagenome.py --all-usage-tracks). Same call signature
+    and output key as the fine-tuned usage heads."""
+
+    def __init__(self, usage_head: nn.Module, cls_head: nn.Module, tracks: list[tuple[str, int, int]]):
+        super().__init__()
+        self.usage_head = usage_head
+        self.cls_head = cls_head
+        self.register_buffer("plus_idx", torch.tensor([p for _, p, _ in tracks]), persistent=False)
+        self.register_buffer("minus_idx", torch.tensor([m for _, _, m in tracks]), persistent=False)
+
+    def forward(self, embeddings_1bp, organism_index, channels_last=False):
+        human = torch.zeros_like(organism_index)
+        pred = self.usage_head(embeddings_1bp, human, channels_last=False)["predictions"]  # (B, T, S)
+        probs = self.cls_head(embeddings_1bp, human, channels_last=False)["probs"]        # (B, 5, S)
+        is_plus = probs[:, [0, 1]].amax(1) >= probs[:, [2, 3]].amax(1)                   # (B, S)
+        out = torch.where(is_plus[:, None], pred[:, self.plus_idx], pred[:, self.minus_idx])
+        return {"predictions": out.transpose(1, 2) if channels_last else out}
+
+
+def build_ag1_model(weights: Path, tracks, device, logger) -> tuple[nn.Module, dict[int, nn.Module]]:
+    from alphagenome_pytorch import AlphaGenome
+    from alphagenome_pytorch.config import DtypePolicy
+
+    logger.info(f"Loading pre-trained AlphaGenome (all heads) from {weights} ...")
+    model = AlphaGenome.from_pretrained(str(weights), dtype_policy=DtypePolicy.mixed_precision(),
+                                        device=device)
+    model.eval()
+    head = AG1TissueUsageHead(model.splice_sites_usage_head, model.splice_sites_classification_head,
+                              tracks).to(device).eval()
+    return model, {0: head}
+
 
 def collect_predictions(
     model: nn.Module,
@@ -1662,8 +1813,16 @@ def compute_tissue_contrast(
     - sign_correct_frac: fraction of eligible sites where pred_gap > 0 (the
       model at least predicts the right *direction* of enrichment) -- mirrors
       the report's cross-species "sign-correct %" statistic (Fig 15).
+    - spearman_r: rank correlation of pred_gap vs true_gap across eligible
+      sites -- less driven by a few large gaps than pearson_r.
+    Computed on every (site, tissue) pair passing the coverage gate, no marker
+    floor (the marker gate truncates true_gap, which lowers pearson_r/spearman_r):
+    - n_pairs, all_pairs_pearson_r, all_pairs_spearman_r: correlation of
+      pred_gap vs true_gap over all those pairs.
+    - false_marker_frac: among pairs with |true_gap| < 0.05 (no tissue
+      contrast), the fraction predicted as markers (pred_gap > marker_floor).
     """
-    from scipy.stats import pearsonr
+    from scipy.stats import pearsonr, spearmanr
 
     tissue_to_idx: dict[str, list[int]] = {}
     for cond_idx, name in idx_to_label.items():
@@ -1673,8 +1832,16 @@ def compute_tissue_contrast(
     _empty_slot = {
         "n_sites_eligible": 0, "mean_true_gap": float("nan"), "mean_pred_gap": float("nan"),
         "compression_ratio": float("nan"), "rmse": float("nan"), "pearson_r": float("nan"),
-        "sign_correct_frac": float("nan"),
+        "spearman_r": float("nan"), "sign_correct_frac": float("nan"),
+        "n_pairs": 0, "all_pairs_pearson_r": float("nan"), "all_pairs_spearman_r": float("nan"),
+        "false_marker_frac": float("nan"),
     }
+
+    def _corr(a: np.ndarray, b: np.ndarray, fn) -> float:
+        if a.size < 2 or a.std() <= 1e-8 or b.std() <= 1e-8:
+            return float("nan")
+        r = fn(a, b)[0]
+        return float(r) if np.isfinite(r) else float("nan")
 
     all_cond_idxs = sorted({c for idxs in tissue_to_idx.values() for c in idxs if c in usage_per_cond})
     if len(tissue_to_idx) < 2 or not all_cond_idxs:
@@ -1718,45 +1885,57 @@ def compute_tissue_contrast(
         rest_true = (true_mat[:, rest_mask] * mask_mat[:, rest_mask]).sum(axis=1) / rest_denom
         return own_n, rest_n, own_pred - rest_pred, own_true - rest_true
 
-    def _summarize(pred_gap: np.ndarray, true_gap: np.ndarray) -> dict:
+    def _summarize(pred_gap: np.ndarray, true_gap: np.ndarray,
+                   pair_pred: np.ndarray, pair_true: np.ndarray) -> dict:
+        """pred_gap/true_gap: marker sites; pair_pred/pair_true: all gated pairs."""
+        out = dict(_empty_slot)
+        if pair_pred.size:
+            flat = np.abs(pair_true) < 0.05
+            out.update({
+                "n_pairs": int(pair_pred.size),
+                "all_pairs_pearson_r": _corr(pair_pred, pair_true, pearsonr),
+                "all_pairs_spearman_r": _corr(pair_pred, pair_true, spearmanr),
+                "false_marker_frac": float((pair_pred[flat] > marker_floor).mean()) if flat.any() else float("nan"),
+            })
         if pred_gap.size == 0:
-            return dict(_empty_slot)
+            return out
         mean_true_gap = float(true_gap.mean())
         mean_pred_gap = float(pred_gap.mean())
-        rmse = float(np.sqrt(np.mean((pred_gap - true_gap) ** 2)))
-        sign_correct_frac = float((pred_gap > 0).mean())
-        if pred_gap.size >= 2 and pred_gap.std() > 1e-8 and true_gap.std() > 1e-8:
-            r, _ = pearsonr(pred_gap, true_gap)
-            pearson_r = float(r) if np.isfinite(r) else float("nan")
-        else:
-            pearson_r = float("nan")
-        compression_ratio = mean_pred_gap / mean_true_gap if abs(mean_true_gap) > 1e-8 else float("nan")
-        return {
+        out.update({
             "n_sites_eligible": int(pred_gap.size),
             "mean_true_gap": mean_true_gap,
             "mean_pred_gap": mean_pred_gap,
-            "compression_ratio": compression_ratio,
-            "rmse": rmse,
-            "pearson_r": pearson_r,
-            "sign_correct_frac": sign_correct_frac,
-        }
+            "compression_ratio": mean_pred_gap / mean_true_gap if abs(mean_true_gap) > 1e-8 else float("nan"),
+            "rmse": float(np.sqrt(np.mean((pred_gap - true_gap) ** 2))),
+            "pearson_r": _corr(pred_gap, true_gap, pearsonr),
+            "spearman_r": _corr(pred_gap, true_gap, spearmanr),
+            "sign_correct_frac": float((pred_gap > 0).mean()),
+        })
+        return out
 
     per_tissue: dict[str, dict] = {}
-    all_pred_gap: list[float] = []
-    all_true_gap: list[float] = []
+    all_pred_gap: list[np.ndarray] = []
+    all_true_gap: list[np.ndarray] = []
+    all_pair_pred: list[np.ndarray] = []
+    all_pair_true: list[np.ndarray] = []
 
     for tissue in sorted(tissue_to_idx):
         cols_own = [col_of[c] for c in tissue_to_idx[tissue] if c in col_of]
         if not cols_own or len(cols_own) >= T:
             continue
         own_n, rest_n, pred_gap, true_gap = _own_rest_gap(cols_own)
-        eligible = (own_n >= min_conditions) & (rest_n >= min_conditions) & (true_gap > marker_floor)
+        gated = (own_n >= min_conditions) & (rest_n >= min_conditions)
+        eligible = gated & (true_gap > marker_floor)
         pg, tg = pred_gap[eligible], true_gap[eligible]
-        per_tissue[tissue] = _summarize(pg, tg)
-        all_pred_gap.extend(pg.tolist())
-        all_true_gap.extend(tg.tolist())
+        pp, pt = pred_gap[gated], true_gap[gated]
+        per_tissue[tissue] = _summarize(pg, tg, pp, pt)
+        all_pred_gap.append(pg)
+        all_true_gap.append(tg)
+        all_pair_pred.append(pp)
+        all_pair_true.append(pt)
 
-    overall = _summarize(np.array(all_pred_gap), np.array(all_true_gap))
+    cat = lambda xs: np.concatenate(xs) if xs else np.empty(0)
+    overall = _summarize(cat(all_pred_gap), cat(all_true_gap), cat(all_pair_pred), cat(all_pair_true))
     return {"overall": overall, "per_tissue": per_tissue}
 
 
@@ -2593,25 +2772,27 @@ def print_tissue_contrast_metrics(org_name: str, tc_m: dict, logger: logging.Log
     log_func = logger.info if logger else print
     overall = tc_m.get("overall", {})
     log_func(f"\n{org_name} - Tissue Contrast (one-vs-rest marker sites, mirrors training tissue_contrast loss):")
-    log_func(
-        f"  {'Overall':<15s} true_gap={overall.get('mean_true_gap', float('nan')):>7.4f}  "
-        f"pred_gap={overall.get('mean_pred_gap', float('nan')):>7.4f}  "
-        f"compression={overall.get('compression_ratio', float('nan')):>6.2f}  "
-        f"rmse={overall.get('rmse', float('nan')):>7.4f}  "
-        f"r={overall.get('pearson_r', float('nan')):>7.4f}  "
-        f"sign_correct={overall.get('sign_correct_frac', float('nan')):>6.1%}  "
-        f"n={overall.get('n_sites_eligible', 0):,}"
-    )
-    for tissue, m in sorted(tc_m.get("per_tissue", {}).items()):
-        log_func(
-            f"  {tissue:<15s} true_gap={m['mean_true_gap']:>7.4f}  "
-            f"pred_gap={m['mean_pred_gap']:>7.4f}  "
-            f"compression={m['compression_ratio']:>6.2f}  "
-            f"rmse={m['rmse']:>7.4f}  "
-            f"r={m['pearson_r']:>7.4f}  "
-            f"sign_correct={m['sign_correct_frac']:>6.1%}  "
-            f"n={m['n_sites_eligible']:,}"
+    nan = float("nan")
+
+    def line(name: str, m: dict) -> str:
+        return (
+            f"  {name:<15s} true_gap={m.get('mean_true_gap', nan):>7.4f}  "
+            f"pred_gap={m.get('mean_pred_gap', nan):>7.4f}  "
+            f"compression={m.get('compression_ratio', nan):>6.2f}  "
+            f"rmse={m.get('rmse', nan):>7.4f}  "
+            f"r={m.get('pearson_r', nan):>7.4f}  "
+            f"rho={m.get('spearman_r', nan):>7.4f}  "
+            f"sign_correct={m.get('sign_correct_frac', nan):>6.1%}  "
+            f"n={m.get('n_sites_eligible', 0):,}  |  "
+            f"all pairs r={m.get('all_pairs_pearson_r', nan):>7.4f}  "
+            f"rho={m.get('all_pairs_spearman_r', nan):>7.4f}  "
+            f"false_marker={m.get('false_marker_frac', nan):>6.1%}  "
+            f"n={m.get('n_pairs', 0):,}"
         )
+
+    log_func(line("Overall", overall))
+    for tissue, m in sorted(tc_m.get("per_tissue", {}).items()):
+        log_func(line(tissue, m))
 
 
 # ---------------------------------------------------------------------------
@@ -2632,10 +2813,22 @@ def main() -> None:
     # means a stale/moved path fails fast without destroying that history --
     # it's preserved for a future run once the path is fixed, rather than
     # being wiped by every failed attempt in between.
-    pth_path, default_cfg_path = resolve_checkpoint(args.checkpoint)
-    model_cfg_path = Path(args.model_config) if args.model_config is not None else default_cfg_path
-    if not model_cfg_path.exists():
-        sys.exit(f"Model config not found: {model_cfg_path}")
+    if args.pretrained_ag1:
+        if args.checkpoint:
+            sys.exit("Give either --checkpoint or --pretrained-ag1, not both")
+        pth_path = Path(os.path.expanduser(args.pretrained_ag1))
+        if not pth_path.exists():
+            sys.exit(f"Pre-trained weights not found: {pth_path}")
+        if not args.ag1_usage_tracks or not Path(args.ag1_usage_tracks).exists():
+            sys.exit("--pretrained-ag1 needs an existing --ag1-usage-tracks TSV")
+        model_cfg_path = None
+    else:
+        if not args.checkpoint:
+            sys.exit("--checkpoint is required (or --pretrained-ag1)")
+        pth_path, default_cfg_path = resolve_checkpoint(args.checkpoint)
+        model_cfg_path = Path(args.model_config) if args.model_config is not None else default_cfg_path
+        if not model_cfg_path.exists():
+            sys.exit(f"Model config not found: {model_cfg_path}")
     data_cfg_path = Path(args.data_config)
     if not data_cfg_path.exists():
         sys.exit(f"Data config not found: {data_cfg_path}")
@@ -2648,9 +2841,20 @@ def main() -> None:
     logger.info(f"Log: {log_path}")
 
     # -- Load model config ----------------------------------------------------
-    model_cfg = load_config(model_cfg_path, logger=logger)
-    logger.info(f"Checkpoint   : {pth_path}")
-    logger.info(f"Model config : {model_cfg_path}")
+    if args.pretrained_ag1:
+        model_cfg = ag1_model_config(data_cfg_path, Path(args.ag1_usage_tracks), out_dir)
+        logger.info(f"Pre-trained  : {pth_path}")
+        logger.info(f"AG1 usage tracks: {args.ag1_usage_tracks} -> "
+                    f"{', '.join(f'{t} (+{p}/-{m})' for t, p, m in model_cfg['_ag1_tracks'])}")
+    else:
+        model_cfg = load_config(model_cfg_path, logger=logger)
+        logger.info(f"Checkpoint   : {pth_path}")
+        logger.info(f"Model config : {model_cfg_path}")
+    # Private keys read by match_usage_conditions / match_cross_species_usage_conditions
+    model_cfg["_eval_condition_match"] = args.condition_match
+    if args.model_usage_dir:
+        model_cfg["_eval_model_usage_dir"] = os.path.expanduser(args.model_usage_dir)
+    logger.info(f"Condition match: {args.condition_match}")
     tc_min_conditions = (
         args.tissue_contrast_min_conditions
         if args.tissue_contrast_min_conditions is not None
@@ -2759,14 +2963,17 @@ def main() -> None:
     model_loaded = False
     gpu_released_after_inference = False
     if not args.skip_predictions and any(needs_inference):
-        ckpt = torch.load(pth_path, map_location="cpu", weights_only=False)
-        model = build_model(model_cfg, ckpt, device, logger=logger)
-        
-        # Extract usage heads from the built model (usage heads are now built in build_model)
         usage_heads: dict[int, nn.Module] = {}
-        if model.splice_sites_usage_head is not None:
-            for org_key, head in model.splice_sites_usage_head.items():
-                usage_heads[int(org_key)] = head
+        if args.pretrained_ag1:
+            model, usage_heads = build_ag1_model(pth_path, model_cfg["_ag1_tracks"], device, logger)
+        else:
+            ckpt = torch.load(pth_path, map_location="cpu", weights_only=False)
+            model = build_model(model_cfg, ckpt, device, logger=logger)
+
+            # Extract usage heads from the built model (usage heads are now built in build_model)
+            if model.splice_sites_usage_head is not None:
+                for org_key, head in model.splice_sites_usage_head.items():
+                    usage_heads[int(org_key)] = head
         
         model_loaded = True
 
