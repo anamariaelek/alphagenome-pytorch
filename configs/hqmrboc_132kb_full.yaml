@@ -1,0 +1,268 @@
+# =============================================================================
+# Full fine-tuning (all ~415M parameters, no LoRA) counterpart of
+# hqmrboc_132kb.yaml as it was run for lora_64_emb_traj_tiss2_hqmrboc_132kb
+# (the 131 kb model used for the human-lineage substitution scoring).
+#
+# Identical to that run: 7 species, data paths, fold0 BEDs, organism embedding
+# init, max_sites, observed_conditions_only, oversample_species, loss weights
+# (bce 1 / delta_mse 5 / trajectory_pearson 5 / tissue_contrast 5, two-sided
+# tissue_contrast), 1-epoch BCE-only trajectory warm-up, seed, effective batch
+# 192 as batch 3 x accumulation 64 (the LoRA run was launched with
+# --batch-size 3 --gradient-accumulation-steps 64, overriding the 6 x 32 in
+# hqmrboc_132kb.yaml; see its config.json).
+# (data/<Species>/ in that run's config.json is now data/cardoso_moreira/<Species>/,
+# the same files.)
+#
+# Differences, all because every weight moves now:
+#   - mode: full; lora_* and train_components removed (ignored in full mode)
+#   - lr 2e-5 (LoRA adapters used 1e-4), warmup 500 optimizer steps
+#   - head_lr_mult 10: the newly initialised usage heads train at 2e-4. Chosen from
+#     the sasselab11 pilot sweep (slurm/run_full_pilot_sweep.sh; results in
+#     models/full_pilot_sweep/summary.tsv|png): 100 optimizer steps each, constant lr,
+#     same fixed val subset. Val loss at step 100 (lower is better):
+#         full 2e-5, heads x10   6.21   (traj r 0.175, tissue contrast 0.279)
+#         LoRA 1e-4 (old run)    6.45   (0.167, 0.314)
+#         full 5e-5              6.59   (0.157, 0.333)
+#         full 2e-5              7.00   (0.123, 0.381)
+#         full 1e-5              7.40   (0.067, 0.404)
+#     heads x10 was ahead of LoRA at all 4 val points. A faster trunk with fast heads
+#     (5e-5, heads x4) was not tested; 2e-5 is kept as the safer trunk lr for ~6.9k steps.
+#   - epochs 10: the cosine schedule decays to 0 at the end of epoch 10
+#     (10 x ~693 = ~6.9k optimizer steps). The LoRA run had epochs: 20 but its
+#     job stopped in epoch 8; its best_model is epoch 7, at lr still 0.8 x peak.
+#
+# No early stopping exists in finetune_splice.py: all epochs run, best_model.pth
+# is the lowest-val_loss epoch, epoch_NN.pth is saved every epoch (~5 GB each with
+# the AdamW state -> ~55 GB for 10 epochs + best_model).
+#
+# checkpoint_every_steps: 100 writes checkpoint_step.pth (~5 GB, overwritten) about
+# every 1-1.5 h; resume: auto continues mid-epoch from it, so a killed or timed-out
+# job loses at most ~100 steps instead of the whole epoch.
+#
+# Timing: ~47 h/epoch on sasselab11 (GB10, 3.65 s per micro-batch of 3) -> ~20 days for
+# 10 epochs, so the full run goes to HoreKa 2; sasselab11 is for the pilot sweep
+# (slurm/run_full_pilot_sweep.sh). Peak GPU memory ~30 GB at batch 3 (GB10 smoke test),
+# so H100 94 GB is enough; H200 is fine too. Est. ~10-15 h/epoch -> 10 epochs in
+# ~4-6 days = three chained 48 h jobs.
+#
+# HoreKa 2 (AG_CLUSTER=horeka2; code clone outside ~/sds, so sync these changes to it):
+#   slurm/stage_inputs.sh configs/hqmrboc_132kb_full.yaml
+#   for i in 1 2 3; do
+#     slurm/submit.sh --partition gpu-h100 --mem 64G --cpus 8 --time 48:00:00 \
+#         --name ft-full-tiss2 --sbatch-arg --dependency=singleton \
+#         finetune_splice configs/hqmrboc_132kb_full.yaml
+#   done
+#   (singleton: the 3 jobs run one after another; each resumes from the latest
+#   epoch_NN.pth / checkpoint_step.pth. Submit more the same way if 3 are not enough.)
+#
+# CLI flags always override values set here.
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Multi-species data
+# ---------------------------------------------------------------------------
+# When 'species' is present, per-species datasets are created and combined.
+# Each species may have a different usage_parquet (or none at all).
+# SpeciesGroupedSampler guarantees every batch is single-species, so
+# n_conditions can differ freely between organisms.
+
+species:
+  - name: human
+    genome: $HOME/sds/sd17d003/Anamaria/genomes/ensembl115/fasta/Homo_sapiens.fa
+    annotation_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Homo_sapiens/splice_sites_intersect_usage_protein_coding.parquet
+    usage_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Homo_sapiens/usage.parquet
+    train_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/human/fold0/train.bed
+    val_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/human/fold0/valid.bed
+    organism_index: 0
+
+  - name: mouse
+    genome: $HOME/sds/sd17d003/Anamaria/genomes/mazin/fasta/Mus_musculus.fa
+    annotation_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Mus_musculus/splice_sites_intersect_usage_protein_coding.parquet
+    usage_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Mus_musculus/usage.parquet
+    train_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/mouse/fold0/train.bed
+    val_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/mouse/fold0/valid.bed
+    organism_index: 1
+
+  - name: rat
+    genome: $HOME/sds/sd17d003/Anamaria/genomes/mazin/fasta/Rattus_norvegicus.fa
+    annotation_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Rattus_norvegicus/splice_sites_intersect_usage_protein_coding.parquet
+    usage_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Rattus_norvegicus/usage.parquet
+    train_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/rat/fold0/train.bed
+    val_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/rat/fold0/valid.bed
+    organism_index: 2
+  
+  - name: rabbit
+    genome: $HOME/sds/sd17d003/Anamaria/genomes/mazin/fasta/Oryctolagus_cuniculus.fa
+    annotation_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Oryctolagus_cuniculus/splice_sites_intersect_usage_protein_coding.parquet
+    usage_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Oryctolagus_cuniculus/usage.parquet
+    train_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/rabbit/fold0/train.bed
+    val_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/rabbit/fold0/valid.bed
+    organism_index: 3
+  
+  - name: opossum
+    genome: $HOME/sds/sd17d003/Anamaria/genomes/mazin/fasta/Monodelphis_domestica.fa
+    annotation_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Monodelphis_domestica/splice_sites_intersect_usage_protein_coding.parquet
+    usage_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Monodelphis_domestica/usage.parquet
+    train_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/opossum/fold0/train.bed
+    val_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/opossum/fold0/valid.bed
+    organism_index: 4
+
+  - name: macaque
+    genome: $HOME/sds/sd17d003/Anamaria/genomes/ensembl115/fasta/Macaca_mulatta.fa
+    annotation_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Macaca_mulatta/splice_sites_intersect_usage_protein_coding.parquet
+    usage_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Macaca_mulatta/usage.parquet
+    train_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/macaque/fold0/train.bed
+    val_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/macaque/fold0/valid.bed
+    organism_index: 5
+    
+  - name: chicken
+    genome: $HOME/sds/sd17d003/Anamaria/genomes/mazin/fasta/Gallus_gallus.fa
+    annotation_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Gallus_gallus/splice_sites_intersect_usage_protein_coding.parquet
+    usage_parquet: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/data/cardoso_moreira/Gallus_gallus/usage.parquet
+    train_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/chicken/fold0/train.bed
+    val_bed: $HOME/sds/sd17d003/Anamaria/borzoi_folds/results_orthologs_132kb_protein_coding/chicken/fold0/valid.bed
+    organism_index: 6
+
+organism_embedding_init:
+  0: 0   # new organism 0 from pretrained organism 0
+  1: 1   # new organism 1 from pretrained organism 1
+  2: 1   # new organism 2 from pretrained organism 1
+  3: 1   # new organism 3 from pretrained organism 1
+  4: 1   # new organism 4 from pretrained organism 1
+  5: 0   # new organism 5 from pretrained organism 0
+  6: 1   # new organism 6 from pretrained organism 1
+
+# ---------------------------------------------------------------------------
+# Pretrained weights
+# ---------------------------------------------------------------------------
+pretrained_weights: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai_code/checkpoints/model_fold_0.safetensors
+
+# ---------------------------------------------------------------------------
+# Training mode: linear-probe | lora | full
+# ---------------------------------------------------------------------------
+mode: full
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+sequence_length: 131072    # used lengths: 131072 196608 524288
+max_sites: 1024
+cache_genome: false        # false (default): lazy on-demand FASTA reads (fast startup, low RAM). true: load whole genome into RAM (~12 GB for hg38; slow startup)
+# Set coordinate base for usage parquet
+# 1 = Spliser default (1-based coordinates) — use this unless you explicitly converted to 0-based
+# 0 = already converted to 0-based coordinates
+usage_coord_base: 0
+
+# observed_conditions_only: false (default) means unobserved conditions are treated as 0 and included in loss
+# observed_conditions_only: true means only compute loss for:
+#     1) observed conditions in tissues with at least one observed timepoint, and
+#     2) all conditions in tissues with no observed timepoints (treating them as 0)
+observed_conditions_only: true
+
+# Balance the training sampler: cyclically resample smaller species (rabbit, chicken
+# currently have ~40% fewer windows than human/mouse/rat/opossum) up to the largest
+# species' window count, so every species gets the same number of batches/gradient
+# updates per epoch. Validation sampler is left unbalanced (per-species eval metrics
+# stay representative of the true data distribution).
+oversample_species: true
+
+# ---------------------------------------------------------------------------
+# Model / LoRA
+# ---------------------------------------------------------------------------
+dtype: bfloat16            # bfloat16 | float32
+gradient_checkpointing: true
+
+train_species_embeddings: true
+
+# mode: full trains every parameter, so no lora_* / train_components here
+# (the LoRA run had lora_rank 64, alpha 128, q/k/v_proj + linear_embedding,
+# train_components: embedder_1bp).
+
+# ---------------------------------------------------------------------------
+# Optimiser
+# ---------------------------------------------------------------------------
+epochs: 10                        # cosine schedule length; changing it mid-run reshapes the LR curve
+batch_size: 3
+gradient_accumulation_steps: 64   # effective batch = batch_size * accum * gpus = 192 (as the LoRA run)
+lr: 2.0e-5
+head_lr_mult: 10                 # usage/junction heads at lr x 10 = 2e-4 (see header)
+weight_decay: 0.1
+warmup_steps: 500
+lr_schedule: cosine              # cosine | constant
+
+# Loss weights
+cls_weight: 1.0
+usage_weight: 1.0
+
+# Dictionary of usage loss component weights. Trajectory terms are computed PER-TISSUE
+# over that tissue's developmental timepoints (not all conditions concatenated), so they
+# capture within-tissue dynamics rather than tissue-level offsets.
+#   bce:                BCE on absolute usage (level), summed independently over every
+#                       real biological replicate observation (not a single collapsed
+#                       value per site/condition), coverage-weighted by each replicate's
+#                       own Alpha+Beta read count when available (equivalent to the
+#                       correct Binomial log-likelihood).
+#   delta_mse:          per-(site,tissue) centered MSE (trajectory magnitude), restricted
+#                       to sites that clear the exc5 excursion filter (genuinely dynamic,
+#                       not flat/noisy/an outlier timepoint); equal-weighted across sites.
+#   trajectory_pearson: 1 - PearsonR per (site,tissue) (trajectory direction), same exc5
+#                       filter as delta_mse.
+#   tissue_contrast:    per-(site,tissue) one-vs-rest usage contrast -- own-tissue mean
+#                       usage vs. the mean pooled across every other tissue, restricted to
+#                       genuine one-vs-rest markers (true contrast > marker_floor=0.25);
+#                       addresses splicing_specificity_eval/report.md's "Differential
+#                       tissue usage" finding that marker-site predictions are compressed
+#                       toward the middle instead of sharply elevated in their own tissue.
+# train_usage_trajectory_corr (per-tissue temporal Pearson) is logged regardless of weights.
+# tissue_contrast is NOT part of the usage_traj_warmup_epochs ramp below (always at full
+# weight from epoch 1, like bce) -- only delta_mse/trajectory_pearson are ramped.
+usage_loss_weights:
+  bce: 1.0
+  delta_mse: 5.0
+  trajectory_pearson: 5.0
+  tissue_contrast: 5.0
+
+# BCE-only warm-up. The per-tissue traj_r / train_usage_trajectory_corr is still logged during warm-up.
+usage_traj_warmup_epochs: 1
+
+# Gradient clipping (0 to disable)
+max_grad_norm: 1.0 
+
+# ---------------------------------------------------------------------------
+# Performance
+# ---------------------------------------------------------------------------
+num_workers: 2             # Reduced to 2 to minimize RAM usage from worker processes
+use_amp: true              # set false to disable AMP
+compile: true              # torch.compile for fused kernels
+# Fraction of GPU memory this process may use (1.0 = no cap). Set <1.0 to leave
+# headroom or share the GPU (applies torch.cuda.set_per_process_memory_fraction).
+cuda_memory_fraction: 1.0
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+wandb: false
+wandb_project: alphagenome-splice
+# wandb_entity: my-team
+log_every: 10
+
+# ---------------------------------------------------------------------------
+# Output / checkpoin1ting
+# ---------------------------------------------------------------------------
+output_dir: $HOME/sds/sd17d003/Anamaria/alphagenome_genomicsxai/models/
+run_name: full_emb_traj_tiss2_hqmrboc_132kb      # defaults to timestamp; "tiss2" = two-sided tissue_contrast
+save_every: 1
+checkpoint_every_steps: 100     # mid-epoch checkpoint_step.pth (see header)
+# Stop after 3 consecutive epochs without a new best val_loss (never before epoch 4).
+# Conservative on purpose: the LoRA run improved every epoch (by 0.01-0.03 late on), and
+# the low-lr end of the cosine schedule often gives the best epoch. The counter is saved
+# in the checkpoints; a chained job started after an early stop exits immediately.
+early_stopping_patience: 3
+
+# Resume: path to checkpoint, or "auto" to find latest in output_dir
+resume: auto
+
+# ---------------------------------------------------------------------------
+# Reproducibility
+# ---------------------------------------------------------------------------
+seed: 1950
