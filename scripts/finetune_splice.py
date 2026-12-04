@@ -143,6 +143,8 @@ from alphagenome_pytorch.extensions.finetuning.heads import (
     create_splice_classification_finetuning_head,
     create_splice_junction_finetuning_head,
     create_splice_usage_finetuning_head,
+    init_usage_head_from_pretrained,
+    usage_track_rows,
 )
 from alphagenome_pytorch.extensions.finetuning.transfer import (
     load_trunk,
@@ -821,6 +823,21 @@ def parse_args() -> argparse.Namespace:
         int(k): expand_path(v) for k, v in (config_data.get("junction_init_metadata") or {}).items()
     }
 
+    # Usage heads from pretrained usage tracks: tissue → pretrained usage track name.
+    # Builds stranded usage heads (StrandMergedSpliceUsageHead) and copies each
+    # tissue's track (+ and - strand rows) into them. The rows are looked up in
+    # usage_init_metadata (pretrained organism → metadata CSV; default:
+    # junction_init_metadata). Tissues without a track keep a random start.
+    args.usage_head_init_tracks = {
+        str(k): str(v) for k, v in (config_data.get("usage_head_init_tracks") or {}).items()
+    }
+    args.usage_init_metadata = {
+        int(k): expand_path(v) for k, v in (config_data.get("usage_init_metadata") or {}).items()
+    } or dict(args.junction_init_metadata)
+    args.usage_head_stranded = bool(config_data.get("usage_head_stranded", bool(args.usage_head_init_tracks)))
+    if args.usage_head_init_tracks and not args.usage_head_stranded:
+        raise ValueError("usage_head_init_tracks needs usage_head_stranded: true (or unset)")
+
     args.species_specs = species_specs
     return args
 
@@ -860,6 +877,9 @@ def create_datasets(args: argparse.Namespace, rank: int):
     species_n_conditions: dict[int, int] = {}  # organism_index → n_conditions
     tissue_cond_groups_by_org: dict[int, list] = {}  # organism_index → per-tissue condition groups
     species_junction_conditions: dict[int, dict[str, int]] = {}  # organism_index → condition_labels
+    # organism_index → usage condition_labels (for usage_head_init_tracks); set on args
+    # so create_model can match conditions to pretrained usage tracks.
+    args.species_usage_conditions = {}
 
     for spec in args.species_specs:
         name = spec["name"]
@@ -879,6 +899,7 @@ def create_datasets(args: argparse.Namespace, rank: int):
             print_rank0(f"  [{name}] observed_conditions_only={args.observed_conditions_only} (True=only observed, False=unobserved as 0)", rank)
             cond = usage_index.n_conditions
             species_n_conditions[spec["organism_index"]] = cond
+            args.species_usage_conditions[spec["organism_index"]] = usage_index.condition_labels
             tissue_cond_groups_by_org[spec["organism_index"]] = usage_index.tissue_cond_groups
             print_rank0(f"  [{name}] Usage conditions: {cond} "
                         f"({len(usage_index.tissue_cond_groups)} tissue groups for trajectory loss)", rank)
@@ -1257,14 +1278,35 @@ def create_model(
     # Create per-species usage heads (one per organism that has usage data)
     # Store as ModuleDict under model.splice_sites_usage_head
     usage_heads: dict[int, nn.Module] = {}
+    stranded = bool(getattr(args, "usage_head_stranded", False))
+    init_tracks = getattr(args, "usage_head_init_tracks", None) or {}
+    usage_prefix = "splice_sites_usage_head."
+    pretrained_usage = {k[len(usage_prefix):]: v for k, v in state_dict.items() if k.startswith(usage_prefix)}
+    if init_tracks and not pretrained_usage:
+        raise ValueError(f"usage_head_init_tracks is set, but {args.pretrained_weights} has no usage head")
     for org_idx, n_cond in species_n_conditions.items():
         if n_cond > 0:
-            usage_heads[org_idx] = create_splice_usage_finetuning_head(
+            head = create_splice_usage_finetuning_head(
                 n_conditions=n_cond,
                 num_organisms=num_organisms,
+                stranded=stranded,
             )
+            init = "random init"
+            if init_tracks:
+                src = organism_embedding_init.get(org_idx, org_idx)
+                meta = args.usage_init_metadata.get(src) or args.usage_init_metadata.get(0)
+                if meta is None:
+                    raise ValueError("usage_head_init_tracks needs usage_init_metadata (or junction_init_metadata)")
+                labels = args.species_usage_conditions[org_idx]
+                rows = usage_track_rows(labels, init_tracks, meta)
+                init_usage_head_from_pretrained(head, pretrained_usage, rows, organism_embedding_init)
+                by_idx = {v: k for k, v in labels.items()}
+                init = (f"{len(rows)}/{n_cond} conditions from pretrained usage tracks: "
+                        + ", ".join(f"{by_idx[c]} <- +{p}/-{m}" for c, (p, m) in sorted(rows.items())))
+            usage_heads[org_idx] = head
             print(f"Created splice usage head for organism {org_idx} "
-                  f"({n_cond} conditions, 1bp, {num_organisms} organism(s))")
+                  f"({n_cond} conditions{' x 2 strands, merged' if stranded else ''}, 1bp, "
+                  f"{num_organisms} organism(s), {init})")
     
     # Store usage heads in model.splice_sites_usage_head (as ModuleDict for multi-organism)
     if usage_heads:
@@ -1680,6 +1722,8 @@ def main() -> None:
         "tissue_contrast_min_conditions": getattr(args, "tissue_contrast_min_conditions", 2),
         "organism_embedding_init": args.organism_embedding_init,
         "species_n_conditions": species_n_conditions,
+        "usage_head_stranded": bool(getattr(args, "usage_head_stranded", False)),
+        "usage_head_init_tracks": getattr(args, "usage_head_init_tracks", None) or None,
         "species_n_junction_conditions": species_n_junction_conditions,
         "max_junction_sites": args.max_junction_sites,
         "junction_count_norm": args.junction_count_norm,
